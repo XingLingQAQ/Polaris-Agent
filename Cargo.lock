@@ -1020,10 +1020,14 @@ name = "polaris-agent"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "futures-util",
  "getrandom 0.2.17",
+ "h2",
  "hex",
+ "http",
+ "libc",
  "rcgen",
  "reqwest",
  "rustls",

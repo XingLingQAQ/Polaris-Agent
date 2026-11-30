@@ -15,8 +15,29 @@ pub fn build_basic_report(
     report_interval_secs: u64,
 ) -> Result<RpcRequest> {
     let name = hostname();
-    let mut capabilities = vec!["probe_http", "probe_tcp", "probe_udp", "probe_ssl", "probe_domain", "probe_dns", "commands", "config_v1"];
-    if crate::probe_network::supports_icmp() { capabilities.push("probe_icmp"); }
+    let mut capabilities = vec![
+        "probe_http",
+        "probe_tcp",
+        "probe_udp",
+        "probe_ssl",
+        "probe_domain",
+        "probe_dns",
+        "probe_http_chain",
+        "probe_redis",
+        "probe_postgres",
+        "probe_mysql",
+        "probe_grpc",
+        "probe_smtp",
+        "probe_imap",
+        "probe_mqtt",
+        "probe_tls",
+        "probe_websocket",
+        "commands",
+        "config_v1",
+    ];
+    if crate::probe_network::supports_icmp() {
+        capabilities.push("probe_icmp");
+    }
     let params = json!({
         "name": name,
         "os": os_name(),
@@ -217,9 +238,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capabilities_cover_every_implemented_probe_once() {
+        let report = build_basic_report(&AgentExtras::default(), "websocket", 60).unwrap();
+        let value = serde_json::to_value(report).unwrap();
+        let capabilities = value["params"]["capabilities"].as_array().unwrap();
+        let names: std::collections::BTreeSet<_> =
+            capabilities.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(names.len(), capabilities.len());
+        for name in [
+            "http",
+            "tcp",
+            "udp",
+            "ssl",
+            "domain",
+            "http_chain",
+            "redis",
+            "postgres",
+            "mysql",
+            "grpc",
+            "smtp",
+            "imap",
+            "mqtt",
+            "dns",
+            "tls",
+            "websocket",
+        ] {
+            assert!(names.contains(format!("probe_{name}").as_str()), "{name}");
+        }
+        assert!(names.contains("commands") && names.contains("config_v1"));
+        assert_eq!(
+            names.contains("probe_icmp"),
+            crate::probe_network::supports_icmp()
+        );
+    }
+
+    #[test]
     fn windows_version_uses_unicode_and_identifies_windows_11() {
-        assert_eq!(windows_display_name("Windows 10 Pro", "24H2", "26100", 33158), "Windows 11 Pro 24H2 (10.0.26100.33158)");
-        assert_eq!(windows_display_name("Windows 10 专业版", "22H2", "19045", 1), "Windows 10 专业版 22H2 (10.0.19045.1)");
-        assert_eq!(windows_display_name("Windows Server 2025", "", "26100", 1), "Windows Server 2025 (10.0.26100.1)");
+        assert_eq!(
+            windows_display_name("Windows 10 Pro", "24H2", "26100", 33158),
+            "Windows 11 Pro 24H2 (10.0.26100.33158)"
+        );
+        assert_eq!(
+            windows_display_name("Windows 10 专业版", "22H2", "19045", 1),
+            "Windows 10 专业版 22H2 (10.0.19045.1)"
+        );
+        assert_eq!(
+            windows_display_name("Windows Server 2025", "", "26100", 1),
+            "Windows Server 2025 (10.0.26100.1)"
+        );
     }
 }

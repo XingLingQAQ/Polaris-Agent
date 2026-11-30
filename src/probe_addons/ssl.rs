@@ -18,6 +18,8 @@ use url::Url;
 struct ObservingVerifier {
     standard: Arc<WebPkiServerVerifier>,
     certificate: Arc<Mutex<Option<Vec<u8>>>>,
+    verification_failure: Arc<Mutex<Option<String>>>,
+    observe_only: bool,
 }
 
 impl ServerCertVerifier for ObservingVerifier {
@@ -35,8 +37,21 @@ impl ServerCertVerifier for ObservingVerifier {
                 *captured = Some(certificate.as_ref().to_vec());
             }
         }
-        self.standard
-            .verify_server_cert(certificate, intermediates, name, ocsp, time)
+        let result = self
+            .standard
+            .verify_server_cert(certificate, intermediates, name, ocsp, time);
+        if self.observe_only {
+            if let Err(error) = &result {
+                *self
+                    .verification_failure
+                    .lock()
+                    .map_err(|_| Error::General("certificate state unavailable".into()))? =
+                    Some(error.to_string());
+            }
+            Ok(ServerCertVerified::assertion())
+        } else {
+            result
+        }
     }
     fn verify_tls12_signature(
         &self,
@@ -68,11 +83,38 @@ pub(super) async fn check(request: &SslRequest) -> Result<AddonResult> {
 }
 
 async fn check_with_roots(request: &SslRequest, roots: RootCertStore) -> Result<AddonResult> {
+    check_endpoint(request, roots, &request.host, false).await
+}
+
+pub(crate) async fn primary(
+    host: &str,
+    port: u16,
+    server_name: &str,
+    warn_days: u32,
+    roots: RootCertStore,
+) -> Result<AddonResult> {
+    let request = SslRequest {
+        host: host.into(),
+        port,
+        warn_days,
+    };
+    check_endpoint(&request, roots, server_name, true).await
+}
+
+async fn check_endpoint(
+    request: &SslRequest,
+    roots: RootCertStore,
+    server_name: &str,
+    direct: bool,
+) -> Result<AddonResult> {
     let captured = Arc::new(Mutex::new(None));
+    let verification_failure = Arc::new(Mutex::new(None));
     let standard = WebPkiServerVerifier::builder(Arc::new(roots)).build()?;
     let verifier = Arc::new(ObservingVerifier {
         standard,
         certificate: captured.clone(),
+        verification_failure: verification_failure.clone(),
+        observe_only: direct,
     });
     let config = ClientConfig::builder()
         .dangerous()
@@ -84,17 +126,30 @@ async fn check_with_roots(request: &SslRequest, roots: RootCertStore) -> Result<
         request.host.clone()
     };
     let target = Url::parse(&format!("wss://{authority}:{}/", request.port))?;
-    let socket = match Proxy::for_url(&target) {
+    let socket = match if direct {
+        None
+    } else {
+        Proxy::for_url(&target)
+    } {
         Some(proxy) => proxy.connect_tunnel(&target).await?,
         None => TcpStream::connect((request.host.as_str(), request.port)).await?,
     };
-    let name = ServerName::try_from(request.host.clone())
+    let name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| anyhow!("invalid TLS server name"))?;
     let connection = TlsConnector::from(Arc::new(config))
         .connect(name, socket)
         .await;
-    let trusted = connection.is_ok();
-    let failure = connection.as_ref().err().map(ToString::to_string);
+    if direct {
+        if let Err(error) = connection {
+            return Err(error.into());
+        }
+    }
+    let failure = verification_failure
+        .lock()
+        .ok()
+        .and_then(|v| v.clone())
+        .or_else(|| connection.as_ref().err().map(ToString::to_string));
+    let trusted = connection.is_ok() && failure.is_none();
     drop(connection);
     let bytes = captured
         .lock()
@@ -121,7 +176,18 @@ async fn check_with_roots(request: &SslRequest, roots: RootCertStore) -> Result<
         days.round()
     );
     if let Some(failure) = failure {
-        message.push_str(&format!(" · TLS verification failed: {failure}"));
+        if direct {
+            message = format!("certificate verification failed: {failure}");
+        } else {
+            message.push_str(&format!(" · TLS verification failed: {failure}"));
+        }
+    } else if direct {
+        message = if days <= f64::from(request.warn_days) {
+            "certificate expires soon"
+        } else {
+            "certificate valid"
+        }
+        .into();
     }
     Ok(AddonResult {
         status: if valid && days > f64::from(request.warn_days) {
@@ -142,6 +208,42 @@ async fn check_with_roots(request: &SslRequest, roots: RootCertStore) -> Result<
 mod tests {
     use super::*;
     use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    #[tokio::test]
+    async fn primary_tls_separates_certificate_warnings_from_transport_failures() {
+        for (expired, trusted, name, warn_days, status) in [
+            (false, true, "localhost", 14, 1),
+            (false, true, "localhost", 365000, 2),
+            (false, true, "wrong.test", 14, 2),
+            (true, true, "localhost", 14, 2),
+            (false, false, "localhost", 14, 2),
+        ] {
+            let (port, der, server) = fixture(expired).await;
+            let mut roots = RootCertStore::empty();
+            if trusted {
+                roots.add(der).unwrap();
+            } else {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+            let reading = primary("127.0.0.1", port, name, warn_days, roots)
+                .await
+                .unwrap();
+            assert_eq!(reading.status, status, "{}", reading.message);
+            assert!(reading.days_left.is_some());
+            if expired {
+                assert!(reading.days_left.unwrap() < 0.0);
+            }
+            server.await.unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        assert!(primary("127.0.0.1", port, "localhost", 14, roots)
+            .await
+            .is_err());
+    }
 
     async fn fixture(expired: bool) -> (u16, CertificateDer<'static>, tokio::task::JoinHandle<()>) {
         let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]);

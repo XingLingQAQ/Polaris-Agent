@@ -1,3 +1,11 @@
+mod dns;
+mod http_chain;
+#[cfg(test)]
+mod integration_tests;
+mod middleware;
+mod transport;
+mod websocket;
+
 use std::{
     collections::VecDeque,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -18,8 +26,8 @@ use crate::{
     commands::{self, Action, Command, CommandResultBody, Signal},
     config::Config,
     probe_addons::{AddonRequest, AddonResults},
+    retry::{Rejection, Retry},
     rpc::endpoint,
-    retry::{Retry, Rejection},
     updater::UpdateResult,
 };
 
@@ -44,12 +52,20 @@ struct Job {
     expected_status: String,
     keyword: Option<String>,
     timeout_ms: u64,
+    #[serde(default)]
+    warn_days: u32,
     lease_expires_at: u64,
     lease_token: String,
 }
 
 #[derive(Clone, Serialize)]
 struct ResultBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<Vec<http_chain::StepResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    days_left: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records: Option<Vec<String>>,
     addons: AddonResults,
     run_id: String,
     lease_token: String,
@@ -60,7 +76,12 @@ struct ResultBody {
     message: String,
 }
 
+#[derive(Default)]
 struct Outcome {
+    steps: Option<Vec<http_chain::StepResult>>,
+    days_left: Option<f64>,
+    records: Option<Vec<String>>,
+    latency_ms: Option<u64>,
     status: u8,
     status_code: u16,
     message: String,
@@ -77,7 +98,10 @@ fn target_client_builder() -> reqwest::ClientBuilder {
 pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
     let (jobs_url, results_url, commands_url) = match job_urls(&cfg) {
         Ok(urls) => urls,
-        Err(error) => { tracing::error!(error = %crate::retry::describe(&error), "cannot configure Agent job endpoints"); return; }
+        Err(error) => {
+            tracing::error!(error = %crate::retry::describe(&error), "cannot configure Agent job endpoints");
+            return;
+        }
     };
     let control_client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -86,14 +110,19 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
         .build()
     {
         Ok(client) => client,
-        Err(error) => { tracing::error!(%error, "cannot initialize Agent control client"); return; }
+        Err(error) => {
+            tracing::error!(%error, "cannot initialize Agent control client");
+            return;
+        }
     };
     // 目标探测使用独立客户端，不继承控制面允许的不安全 TLS 设置。
     // Probe targets with a separate client that does not inherit insecure control-plane TLS settings.
-    let target_client = match target_client_builder().build()
-    {
+    let target_client = match target_client_builder().build() {
         Ok(client) => client,
-        Err(error) => { tracing::error!(%error, "cannot initialize probe target client"); return; }
+        Err(error) => {
+            tracing::error!(%error, "cannot initialize probe target client");
+            return;
+        }
     };
     let (result_tx, result_rx) = mpsc::channel(MAX_QUEUE);
     tokio::spawn(upload_loop(control_client.clone(), results_url, result_rx));
@@ -113,23 +142,43 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
     loop {
         ticker.tick().await;
         if config_retry.ready() {
-            match configuration.synchronize(&control_client, &mut cfg, &signals).await {
+            match configuration
+                .synchronize(&control_client, &mut cfg, &signals)
+                .await
+            {
                 Ok(()) => config_retry.success("configuration exchange"),
-                Err(error) => { config_retry.fail(&error, "configuration exchange"); }
+                Err(error) => {
+                    config_retry.fail(&error, "configuration exchange");
+                }
             }
         }
-        if !polling.ready() { continue; }
+        if !polling.ready() {
+            continue;
+        }
         let fetched = async {
-            let response = control_client.get(jobs_url.clone()).timeout(Duration::from_secs(15))
-                .send().await.map_err(reqwest::Error::without_url)?;
-            if !response.status().is_success() { return Err(Rejection::from_response(&response).into()); }
+            let response = control_client
+                .get(jobs_url.clone())
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                return Err(Rejection::from_response(&response).into());
+            }
             let bytes = read_limited(response, MAX_BODY).await?;
             let valid = decode_jobs(&bytes)?;
             Ok::<_, anyhow::Error>((bytes, valid))
-        }.await;
+        }
+        .await;
         let (bytes, valid) = match fetched {
-            Ok(result) => { polling.success("job polling"); result }
-            Err(error) => { polling.fail(&error, "job polling"); continue; }
+            Ok(result) => {
+                polling.success("job polling");
+                result
+            }
+            Err(error) => {
+                polling.fail(&error, "job polling");
+                continue;
+            }
         };
         // Worth stopping the jobs for: the batch belongs to the machine this
         // command is about to restart or replace.
@@ -189,9 +238,12 @@ async fn run_command(
             match tokio::task::spawn_blocking(move || crate::restart::prepare(&config)).await {
                 Ok(Ok(())) => (ack(command, "restart handoff prepared"), true),
                 Ok(Err(error)) => (fail(command, format!("restart failed: {error:#}")), false),
-                Err(error) => (fail(command, format!("restart worker failed: {error}")), false),
+                Err(error) => (
+                    fail(command, format!("restart worker failed: {error}")),
+                    false,
+                ),
             }
-        },
+        }
         Action::Upgrade => run_update(command, cfg).await,
         Action::CheckUpdate => (run_check(command).await, false),
     };
@@ -379,8 +431,17 @@ async fn upload_loop<T: Reportable>(
         }
         if !retrying {
             match upload_pending(&client, &url, &mut pending).await {
-                Err(error) => { retry.fail(&error, "result delivery"); retrying = true; }
-                Ok(()) => { retry.success("result delivery"); if closed { return; } continue; }
+                Err(error) => {
+                    retry.fail(&error, "result delivery");
+                    retrying = true;
+                }
+                Ok(()) => {
+                    retry.success("result delivery");
+                    if closed {
+                        return;
+                    }
+                    continue;
+                }
             }
         }
         tokio::select! {
@@ -460,12 +521,24 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(budget);
     let primary = async {
+        if job.kind == "http_chain" {
+            return (
+                http_chain::run(&job.options, deadline).await,
+                start.elapsed(),
+            );
+        }
         let outcome = tokio::time::timeout_at(deadline, run_target(client, &job))
             .await
             .unwrap_or(Outcome {
                 status: 0,
                 status_code: 0,
-                message: "probe timed out".into(),
+                message: if middleware::KINDS.contains(&job.kind.as_str()) {
+                    "middleware check timed out"
+                } else {
+                    "probe timed out"
+                }
+                .into(),
+                ..Default::default()
             });
         (outcome, start.elapsed())
     };
@@ -475,7 +548,7 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
     );
     let mut status = outcome.status;
     let mut message = outcome.message;
-    if message.is_empty() && outcome.status == 1 {
+    if outcome.status == 1 && job.kind != "http_chain" {
         if let Some(limit) = job
             .options
             .get("maxLatencyMs")
@@ -484,11 +557,14 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
         {
             if primary_elapsed.as_secs_f64() * 1000.0 > limit {
                 status = 2;
-                message = "response exceeded configured latency threshold".into();
+                message = "response exceeded latency threshold".into();
             }
         }
     }
     Some(ResultBody {
+        steps: outcome.steps,
+        days_left: outcome.days_left,
+        records: outcome.records,
         addons,
         run_id: job.run_id,
         lease_token: job.lease_token,
@@ -498,17 +574,73 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
             .as_secs(),
         status,
         status_code: outcome.status_code,
-        latency_ms: primary_elapsed.as_millis().min(3_600_000) as u64,
+        latency_ms: outcome
+            .latency_ms
+            .unwrap_or(primary_elapsed.as_millis().min(3_600_000) as u64),
         message: crate::util::bounded_text(&message, 512),
     })
 }
 
 async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
+    match job.kind.as_str() {
+        "http_chain" => {
+            return http_chain::run(
+                &job.options,
+                tokio::time::Instant::now() + Duration::from_millis(job.timeout_ms),
+            )
+            .await
+        }
+        kind if middleware::KINDS.contains(&kind) => {
+            return match middleware::check(kind, &job.target, &job.options).await {
+                Ok(()) => Outcome {
+                    status: 1,
+                    ..Default::default()
+                },
+                Err(error) => {
+                    let message = error.to_string();
+                    down(&if matches!(
+                        message.as_str(),
+                        "destination blocked" | "destination unavailable"
+                    ) {
+                        message
+                    } else {
+                        format!("{kind} check failed")
+                    })
+                }
+            }
+        }
+        "dns" => return dns::check(client, &job.target, &job.options["dns"]).await,
+        "tls" => return run_tls(job).await,
+        "websocket" => {
+            return match websocket::check(job).await {
+                Ok(()) => Outcome {
+                    status: 1,
+                    ..Default::default()
+                },
+                Err(error) => down(&error.to_string()),
+            }
+        }
+        "http" | "tcp" | "udp" | "icmp" => {}
+        _ => return down("monitor is not actively probeable"),
+    }
     if job.kind == "udp" || job.kind == "icmp" {
-        let result = if job.kind == "udp" { crate::probe_network::udp(&job.target, &job.options).await }
-            else { crate::probe_network::icmp(&job.target).await };
-        return match result { Ok(()) => Outcome { status: 1, status_code: 0, message: String::new() },
-            Err(error) => down(&format!("{} probe failed: {error}", job.kind.to_uppercase())) };
+        let result = if job.kind == "udp" {
+            crate::probe_network::udp(&job.target, &job.options).await
+        } else {
+            crate::probe_network::icmp(&job.target).await
+        };
+        return match result {
+            Ok(()) => Outcome {
+                status: 1,
+                status_code: 0,
+                message: String::new(),
+                ..Default::default()
+            },
+            Err(error) => down(&format!(
+                "{} probe failed: {error}",
+                job.kind.to_uppercase()
+            )),
+        };
     }
     if job.kind == "tcp" {
         return run_tcp(job).await;
@@ -530,6 +662,7 @@ async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
             status: 0,
             status_code: code,
             message: format!("HTTP {code} not in configured status"),
+            ..Default::default()
         };
     }
     let keyword = job.keyword.as_deref().unwrap_or("");
@@ -544,6 +677,7 @@ async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
                     status: 0,
                     status_code: code,
                     message: "response body unavailable or too large".into(),
+                    ..Default::default()
                 }
             }
         };
@@ -559,6 +693,7 @@ async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
                         status: 0,
                         status_code: code,
                         message: "response body is not JSON".into(),
+                        ..Default::default()
                     }
                 }
             };
@@ -587,6 +722,32 @@ async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
         status: u8::from(message.is_empty()),
         status_code: code,
         message,
+        ..Default::default()
+    }
+}
+
+async fn run_tls(job: &Job) -> Outcome {
+    let result = async {
+        let (host, port) = transport::host_port(&job.target, None)?;
+        let name = transport::text(&job.options, "serverName");
+        crate::probe_addons::ssl::primary(
+            &host,
+            port,
+            if name.is_empty() { &host } else { name },
+            job.warn_days,
+            transport::roots(),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(reading) => Outcome {
+            status: reading.status,
+            days_left: reading.days_left,
+            message: reading.message,
+            ..Default::default()
+        },
+        Err(error) => down(&error.to_string()),
     }
 }
 
@@ -702,6 +863,7 @@ async fn run_tcp(job: &Job) -> Outcome {
         status: 1,
         status_code: 0,
         message: String::new(),
+        ..Default::default()
     }
 }
 
@@ -709,7 +871,9 @@ pub(crate) async fn read_limited(response: reqwest::Response, limit: usize) -> R
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(reqwest::Error::without_url).context("response body read failed")?;
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .context("response body read failed")?;
         if body.len() + chunk.len() > limit {
             anyhow::bail!("response body too large")
         }
@@ -736,7 +900,24 @@ fn valid_job(job: &Job) -> bool {
             && !job.method.is_empty()
             && job.method.len() <= 32;
     }
-    matches!(job.kind.as_str(), "tcp" | "udp" | "icmp") && !job.target.is_empty() && job.target.len() <= 512
+    matches!(
+        job.kind.as_str(),
+        "tcp"
+            | "udp"
+            | "icmp"
+            | "http_chain"
+            | "redis"
+            | "postgres"
+            | "mysql"
+            | "grpc"
+            | "smtp"
+            | "imap"
+            | "mqtt"
+            | "dns"
+            | "tls"
+            | "websocket"
+    ) && !job.target.is_empty()
+        && job.target.len() <= if job.kind == "http_chain" { 8192 } else { 1024 }
 }
 
 fn job_urls(cfg: &Config) -> Result<(Url, Url, Url)> {
@@ -829,6 +1010,7 @@ fn down(message: &str) -> Outcome {
         status: 0,
         status_code: 0,
         message: message.into(),
+        ..Default::default()
     }
 }
 
@@ -907,6 +1089,9 @@ mod tests {
 
     fn result(run_id: &str) -> ResultBody {
         ResultBody {
+            steps: None,
+            days_left: None,
+            records: None,
             addons: AddonResults::default(),
             run_id: run_id.into(),
             lease_token: "lease".into(),
@@ -930,6 +1115,7 @@ mod tests {
             expected_status: "200-299".into(),
             keyword: None,
             timeout_ms: 500,
+            warn_days: 0,
             lease_expires_at: u64::MAX,
             lease_token: "lease".into(),
         }
@@ -1044,6 +1230,9 @@ mod tests {
     async fn rejected_result_stays_queued_until_a_valid_duplicate_ack() {
         let client = reqwest::Client::new();
         let mut pending = VecDeque::from([ResultBody {
+            steps: None,
+            days_left: None,
+            records: None,
             addons: AddonResults::default(),
             run_id: "run".into(),
             lease_token: "lease".into(),
@@ -1273,7 +1462,10 @@ mod tests {
 
             config_path: std::path::PathBuf::from("unused"),
             runtime_overrides: Default::default(),
-            collect_gpus: false, collect_sensors: false, collect_containers: false, container_socket: None,
+            collect_gpus: false,
+            collect_sensors: false,
+            collect_containers: false,
+            container_socket: None,
         };
         let (jobs, results, commands) = job_urls(&cfg).unwrap();
         assert_eq!(jobs.path(), "/api/public/agent/jobs/a%2Fb");
@@ -1330,23 +1522,41 @@ mod tests {
             let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let bytes = certificate.serialize_der().unwrap();
             let der = rustls::pki_types::CertificateDer::from(bytes.clone());
-            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.serialize_private_key_der());
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+                certificate.serialize_private_key_der(),
+            );
             let config = rustls::ServerConfig::builder()
-                .with_no_client_auth().with_single_cert(vec![der], key.into()).unwrap();
+                .with_no_client_auth()
+                .with_single_cert(vec![der], key.into())
+                .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
-                if let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)).accept(socket).await {
+                if let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
+                    .accept(socket)
+                    .await
+                {
                     let mut request = [0; 4096];
                     let _ = tls.read(&mut request).await;
-                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
                 }
             });
             let mut builder = target_client_builder().no_proxy();
-            if trusted { builder = builder.add_root_certificate(reqwest::Certificate::from_der(&bytes).unwrap()); }
+            if trusted {
+                builder =
+                    builder.add_root_certificate(reqwest::Certificate::from_der(&bytes).unwrap());
+            }
             let client = builder.build().unwrap();
-            let host = if correct_name { "localhost" } else { "127.0.0.1" };
+            let host = if correct_name {
+                "localhost"
+            } else {
+                "127.0.0.1"
+            };
             let result = client.get(format!("https://{host}:{port}/")).send().await;
             if trusted && correct_name {
                 assert_eq!(result.unwrap().text().await.unwrap(), "ok");
@@ -1356,5 +1566,4 @@ mod tests {
             server.await.unwrap();
         }
     }
-
 }

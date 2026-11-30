@@ -1,4 +1,4 @@
-mod ssl;
+pub(crate) mod ssl;
 
 use crate::util::bounded_text;
 use anyhow::{anyhow, bail, Result};

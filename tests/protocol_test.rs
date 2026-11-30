@@ -6,12 +6,12 @@
 //!
 //! 协议契约测试逐字段检查 Agent 发出的 JSON-RPC 封装是否符合 Worker 的要求；偏差会导致解析失败。
 
-use serde_json::{json, Value};
 use polaris_agent::commands::{decode_commands, Action};
 use polaris_agent::protocol::{build_basic_report, build_report};
 use polaris_agent::{
     AgentExtras, FinalizedAggregate, InterfaceStats, MountStats, RpcRequest, Sampler, SysSnapshot,
 };
+use serde_json::{json, Value};
 
 fn value_of(req: &RpcRequest) -> Value {
     serde_json::to_value(req).expect("request must serialize")
@@ -91,9 +91,48 @@ fn basic_report_carries_the_transport() {
     assert_eq!(
         ws["params"]["capabilities"],
         if polaris_agent::probe_network::supports_icmp() {
-            json!(["probe_http", "probe_tcp", "probe_udp", "probe_ssl", "probe_domain", "probe_dns", "commands", "config_v1", "probe_icmp"])
+            json!([
+                "probe_http",
+                "probe_tcp",
+                "probe_udp",
+                "probe_ssl",
+                "probe_domain",
+                "probe_dns",
+                "probe_http_chain",
+                "probe_redis",
+                "probe_postgres",
+                "probe_mysql",
+                "probe_grpc",
+                "probe_smtp",
+                "probe_imap",
+                "probe_mqtt",
+                "probe_tls",
+                "probe_websocket",
+                "commands",
+                "config_v1",
+                "probe_icmp"
+            ])
         } else {
-            json!(["probe_http", "probe_tcp", "probe_udp", "probe_ssl", "probe_domain", "probe_dns", "commands", "config_v1"])
+            json!([
+                "probe_http",
+                "probe_tcp",
+                "probe_udp",
+                "probe_ssl",
+                "probe_domain",
+                "probe_dns",
+                "probe_http_chain",
+                "probe_redis",
+                "probe_postgres",
+                "probe_mysql",
+                "probe_grpc",
+                "probe_smtp",
+                "probe_imap",
+                "probe_mqtt",
+                "probe_tls",
+                "probe_websocket",
+                "commands",
+                "config_v1"
+            ])
         }
     );
 
@@ -178,7 +217,9 @@ fn report_envelope_and_nesting() {
 #[test]
 fn report_keeps_unavailable_runtime_metrics_null() {
     let report = value_of(&build_report(&SysSnapshot::default(), 180, &[]));
-    for name in ["load1", "load5", "load15"] { assert!(report["params"]["load"][name].is_null()); }
+    for name in ["load1", "load5", "load15"] {
+        assert!(report["params"]["load"][name].is_null());
+    }
     assert!(report["params"]["connections"]["tcp"].is_null());
     assert!(report["params"]["connections"]["udp"].is_null());
     assert!(report["params"]["process"].is_null());
@@ -237,11 +278,17 @@ fn sampler_returns_snapshot_with_all_fields() {
     }
     assert_eq!(
         snap.net_total_up,
-        snap.interfaces.iter().map(|nic| nic.total_up_bytes).sum::<u64>()
+        snap.interfaces
+            .iter()
+            .map(|nic| nic.total_up_bytes)
+            .sum::<u64>()
     );
     assert_eq!(
         snap.net_total_down,
-        snap.interfaces.iter().map(|nic| nic.total_down_bytes).sum::<u64>()
+        snap.interfaces
+            .iter()
+            .map(|nic| nic.total_down_bytes)
+            .sum::<u64>()
     );
     // Fields must exist and be serializable — spot-check via JSON round-trip
     // 字段必须存在且可序列化；通过 JSON 往返抽查。

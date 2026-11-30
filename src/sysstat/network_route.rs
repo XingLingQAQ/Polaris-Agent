@@ -1,6 +1,46 @@
-use std::net::IpAddr;
-#[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PhysicalAddresses {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl PhysicalAddresses {
+    fn insert(&mut self, address: IpAddr) {
+        match address {
+            IpAddr::V4(ip) if source_v4(ip) => {
+                self.ipv4.get_or_insert(ip);
+            }
+            IpAddr::V6(ip) if public_address(&ip.to_string()).is_some() => {
+                self.ipv6.get_or_insert(ip);
+            }
+            _ => {}
+        }
+    }
+}
+
+// NAT 源地址可为私网；公网身份另行查询。 / NAT sources may be private; discover public identity separately.
+fn source_v4(ip: Ipv4Addr) -> bool {
+    let b = ip.octets();
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && b[0] != 0
+        && b[0] < 240
+        && !(b[0] == 198 && matches!(b[1], 18 | 19))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn addresses_from_text(text: &str) -> PhysicalAddresses {
+    let mut addresses = PhysicalAddresses::default();
+    for ip in text.lines().filter_map(|line| line.trim().parse().ok()) {
+        addresses.insert(ip);
+    }
+    addresses
+}
 
 // 剔除本地与基准测试地址段，避免把 fake-IP 当作公网身份。
 // Reject local and benchmark address ranges so fake-IP addresses are not reported as public identities.
@@ -8,21 +48,11 @@ pub(super) fn public_address(value: &str) -> Option<IpAddr> {
     let address: IpAddr = value.trim().parse().ok()?;
     let usable = match address {
         IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_broadcast()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !(ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19))
+            source_v4(ip)
+                && !ip.is_private()
+                && !(ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
         }
-        IpAddr::V6(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && ip.segments()[0] & 0xfe00 != 0xfc00
-                && ip.segments()[0] & 0xffc0 != 0xfe80
-        }
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().is_none() && ip.segments()[0] & 0xe000 == 0x2000,
     };
     usable.then_some(address)
 }
@@ -39,35 +69,42 @@ pub(super) fn virtual_interface(name: &str) -> bool {
         "wireguard",
         "vpn",
         "utun",
+        "docker",
+        "veth",
+        "bridge",
+        "vmnet",
+        "vboxnet",
     ]
     .iter()
     .any(|marker| name.contains(marker))
-        || name.starts_with("wg")
+        || ["wg", "br-", "virbr", "vnet", "vmenet", "zt"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn physical_address() -> Option<IpAddr> {
+pub(super) fn physical_addresses() -> PhysicalAddresses {
     use std::os::windows::process::CommandExt;
     let script = r#"
 $ErrorActionPreference = 'Stop'
 foreach ($adapter in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
     if ($adapter.OperationalStatus -ne 'Up') { continue }
     if ($adapter.NetworkInterfaceType -notin 'Ethernet','Wireless80211') { continue }
-    if (($adapter.Name + ' ' + $adapter.Description) -match '(?i)tun|tap|clash|mihomo|tailscale|wireguard|vpn') { continue }
+    if (($adapter.Name + ' ' + $adapter.Description) -match '(?i)tun|tap|clash|mihomo|tailscale|wireguard|vpn|docker|veth|bridge|vmnet|vbox|virtual switch|hyper-v virtual') { continue }
     $properties = $adapter.GetIPProperties()
     if (-not ($properties.GatewayAddresses | Where-Object { $_.Address.ToString() -notin '0.0.0.0','::' })) { continue }
     foreach ($unicast in $properties.UnicastAddresses) {
+        if ($unicast.DuplicateAddressDetectionState -ne 'Preferred') { continue }
         $ip = $unicast.Address
-        if ($ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -notmatch '^(127\.|169\.254\.|198\.(18|19)\.)') {
+        if (($properties.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -ne '0.0.0.0' }) -and $ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -notmatch '^(127\.|169\.254\.|198\.(18|19)\.)') {
             [Console]::WriteLine($ip.ToString())
-            exit 0
         }
     }
     foreach ($unicast in $properties.UnicastAddresses) {
+        if ($unicast.DuplicateAddressDetectionState -ne 'Preferred') { continue }
         $ip = $unicast.Address
-        if ($ip.AddressFamily -eq 'InterNetworkV6' -and -not $ip.IsIPv6LinkLocal -and -not $ip.IsIPv6SiteLocal -and -not $ip.IsIPv6Multicast -and $ip.ToString() -notmatch '^(::|::1|f[c-d])$|^f[c-d]') {
+        if (($properties.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetworkV6' -and $_.Address.ToString() -ne '::' }) -and $ip.AddressFamily -eq 'InterNetworkV6' -and -not $ip.IsIPv6LinkLocal -and -not $ip.IsIPv6SiteLocal -and -not $ip.IsIPv6Multicast -and $ip.ToString() -notmatch '^(::|::1|f[c-d])$|^f[c-d]') {
             [Console]::WriteLine($ip.ToString())
-            exit 0
         }
     }
 }
@@ -81,79 +118,137 @@ foreach ($adapter in [System.Net.NetworkInformation.NetworkInterface]::GetAllNet
             script,
         ])
         .creation_flags(0x08000000)
-        .output()
-        .ok()?;
+        .output();
+    let Ok(output) = output else {
+        return PhysicalAddresses::default();
+    };
     if !output.status.success() {
-        return None;
+        return PhysicalAddresses::default();
     }
-    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    addresses_from_text(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn physical_address() -> Option<IpAddr> {
+fn linux_ipv4() -> Option<IpAddr> {
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    linux_ipv4_interfaces(&routes)
+        .into_iter()
+        .find_map(linux_interface_v4)
+        .map(IpAddr::V4)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_ipv4_interfaces(routes: &str) -> Vec<&str> {
     let mut candidates = routes
         .lines()
         .skip(1)
         .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 8 || fields[1] != "00000000" || virtual_interface(fields[0]) {
+            if fields.len() < 8
+                || fields[1] != "00000000"
+                || fields[7] != "00000000"
+                || virtual_interface(fields[0])
+            {
                 return None;
             }
             let gateway = Ipv4Addr::from(u32::from_str_radix(fields[2], 16).ok()?.to_le_bytes());
             let flags = u32::from_str_radix(fields[3], 16).ok()?;
-            if gateway.is_unspecified() || flags & 3 != 3 {
+            if gateway.is_unspecified() || flags & 3 != 3 || flags & 0x200 != 0 {
                 return None;
             }
-            Some((fields[6].parse::<u32>().ok()?, gateway))
+            Some((fields[6].parse::<u32>().ok()?, fields[0]))
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(metric, _)| *metric);
-    for (_, gateway) in candidates {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-        if socket.connect((gateway, 9)).is_ok() {
-            let address = socket.local_addr().ok()?.ip();
-            if !address.is_loopback() && !address.is_unspecified() {
-                return Some(address);
-            }
+    candidates
+        .into_iter()
+        .map(|(_, interface)| interface)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_interface_v4(interface: &str) -> Option<Ipv4Addr> {
+    // 按路由网卡取地址，避免到网关的路由再次落入 TUN。 / Read the routed interface directly; a gateway lookup may select TUN again.
+    let mut head = std::ptr::null_mut();
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return None;
         }
+        let mut current = head;
+        let mut selected = None;
+        while !current.is_null() {
+            let entry = &*current;
+            if !entry.ifa_name.is_null()
+                && !entry.ifa_addr.is_null()
+                && std::ffi::CStr::from_ptr(entry.ifa_name).to_bytes() == interface.as_bytes()
+                && i32::from((*entry.ifa_addr).sa_family) == libc::AF_INET
+                && entry.ifa_flags & libc::IFF_UP as u32 != 0
+            {
+                let socket = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
+                let ip = Ipv4Addr::from(socket.sin_addr.s_addr.to_ne_bytes());
+                if source_v4(ip) {
+                    selected = Some(ip);
+                    break;
+                }
+            }
+            current = entry.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        selected
     }
-    let routes = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
-    let mut candidates = routes
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn physical_addresses() -> PhysicalAddresses {
+    let mut selected = PhysicalAddresses::default();
+    if let Some(ip) = linux_ipv4() {
+        selected.insert(ip);
+    }
+    let routes = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let addresses = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    selected.ipv6 = linux_ipv6(&routes, &addresses);
+    selected
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_ipv6(routes: &str, addresses: &str) -> Option<Ipv6Addr> {
+    let mut routes: Vec<_> = routes
         .lines()
         .filter_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 10
-                || fields[0] != "00000000000000000000000000000000"
-                || fields[1] != "00"
-                || virtual_interface(fields[9])
+            let f: Vec<_> = line.split_whitespace().collect();
+            if f.len() < 10
+                || f[0] != "00000000000000000000000000000000"
+                || f[1] != "00"
+                || virtual_interface(f[9])
+                || u32::from_str_radix(f[8], 16).ok()? & 0x201 != 1
             {
                 return None;
             }
-            let bytes = hex::decode(fields[4]).ok()?;
-            let gateway = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?);
-            if gateway.is_unspecified() {
-                return None;
-            }
-            let index = std::fs::read_to_string(format!("/sys/class/net/{}/ifindex", fields[9]))
-                .ok()?
-                .trim()
-                .parse::<u32>()
-                .ok()?;
-            Some((u32::from_str_radix(fields[5], 16).ok()?, gateway, index))
+            Some((u32::from_str_radix(f[5], 16).ok()?, f[9]))
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|(metric, _, _)| *metric);
-    for (_, gateway, index) in candidates {
-        let socket = UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok()?;
-        if socket
-            .connect(std::net::SocketAddrV6::new(gateway, 9, 0, index))
-            .is_ok()
-        {
-            let address = socket.local_addr().ok()?.ip();
-            if public_address(&address.to_string()).is_some() {
-                return Some(address);
-            }
+        .collect();
+    routes.sort_by_key(|(metric, _)| *metric);
+    for (_, interface) in routes {
+        let mut usable: Vec<_> = addresses
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<_> = line.split_whitespace().collect();
+                if f.len() < 6 || f[5] != interface || f[3] != "00" {
+                    return None;
+                }
+                let flags = u32::from_str_radix(f[4], 16).ok()?;
+                if flags & (0x08 | 0x20 | 0x40) != 0 {
+                    return None;
+                }
+                let bytes = hex::decode(f[0]).ok()?;
+                let ip = Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?);
+                public_address(&ip.to_string())?;
+                Some((flags & 1, ip))
+            })
+            .collect();
+        usable.sort_by_key(|(temporary, _)| *temporary);
+        if let Some((_, ip)) = usable.first() {
+            return Some(*ip);
         }
     }
     None
@@ -161,7 +256,7 @@ pub(super) fn physical_address() -> Option<IpAddr> {
 
 // macOS Ethernet/Wi-Fi BSD devices use en<N>; do not select tunnels,
 // bridges, loopback or peer-to-peer interfaces as the direct-client source.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_physical_interface(name: &str) -> bool {
     !virtual_interface(name)
         && name
@@ -169,7 +264,7 @@ fn macos_physical_interface(name: &str) -> bool {
             .is_some_and(|index| !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_scoped_interfaces(routes: &str) -> impl Iterator<Item = &str> {
     routes.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
@@ -205,11 +300,12 @@ fn macos_interface_address(interface: &str) -> Option<IpAddr> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    let ip: Ipv4Addr = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
+    source_v4(ip).then_some(ip.into())
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn physical_address() -> Option<IpAddr> {
+fn macos_ipv4() -> Option<IpAddr> {
     // Keep the ordinary default-route fast path. A TUN default must not stop
     // discovery: macOS retains the physical gateway in interface-scoped routes.
     let default = std::process::Command::new("/sbin/route")
@@ -232,7 +328,7 @@ pub(super) fn physical_address() -> Option<IpAddr> {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_select_address(
     default: Option<&str>,
     scoped_routes: impl FnOnce() -> Option<String>,
@@ -254,16 +350,129 @@ fn macos_select_address(
     selected
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn physical_addresses() -> PhysicalAddresses {
+    let mut selected = PhysicalAddresses::default();
+    if let Some(ip) = macos_ipv4() {
+        selected.insert(ip);
+    }
+    let routes = std::process::Command::new("/usr/sbin/netstat")
+        .args(["-rn", "-f", "inet6"])
+        .output();
+    if let Ok(routes) = routes {
+        for interface in macos_ipv6_interfaces(&String::from_utf8_lossy(&routes.stdout)) {
+            if let Ok(output) = std::process::Command::new("/sbin/ifconfig")
+                .arg(interface)
+                .output()
+            {
+                if let Some(ip) = macos_ipv6_address(&String::from_utf8_lossy(&output.stdout)) {
+                    selected.ipv6 = Some(ip);
+                    break;
+                }
+            }
+        }
+    }
+    selected
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_ipv6_interfaces(routes: &str) -> Vec<&str> {
+    let mut candidates: Vec<_> = routes
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<_> = line.split_whitespace().collect();
+            if f.len() < 4
+                || f[0] != "default"
+                || !f[2].contains('U')
+                || !f[2].contains('G')
+                || f[2].contains(['R', 'B'])
+                || !macos_physical_interface(f[3])
+            {
+                return None;
+            }
+            Some((f[2].contains('I'), f[3]))
+        })
+        .collect();
+    candidates.sort_by_key(|(scoped, _)| *scoped);
+    candidates
+        .into_iter()
+        .map(|(_, interface)| interface)
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_ipv6_address(text: &str) -> Option<Ipv6Addr> {
+    text.lines().find_map(|line| {
+        let f: Vec<_> = line.split_whitespace().collect();
+        if f.first() != Some(&"inet6")
+            || f.iter()
+                .any(|v| matches!(*v, "tentative" | "duplicated" | "deprecated"))
+        {
+            return None;
+        }
+        match public_address(f.get(1)?)? {
+            IpAddr::V6(ip) => Some(ip),
+            _ => None,
+        }
+    })
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub(super) fn physical_address() -> Option<IpAddr> {
-    None
+pub(super) fn physical_addresses() -> PhysicalAddresses {
+    PhysicalAddresses::default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_families_are_independent_and_exclude_tunnel_addresses() {
+        let dual = addresses_from_text(
+            "198.18.0.1\n127.0.0.1\nfd00::1\nfe80::1\n192.168.1.10\n2606:4700::1234\n10.0.0.2\n",
+        );
+        assert_eq!(dual.ipv4, Some("192.168.1.10".parse().unwrap()));
+        assert_eq!(dual.ipv6, Some("2606:4700::1234".parse().unwrap()));
+        let v4 = addresses_from_text("10.0.0.1");
+        assert!(v4.ipv4.is_some() && v4.ipv6.is_none());
+        let v6 = addresses_from_text("2606:4700::1234");
+        assert!(v6.ipv4.is_none() && v6.ipv6.is_some());
+        assert_eq!(
+            addresses_from_text("fd00::1\n::ffff:8.8.8.8\n198.19.0.1"),
+            PhysicalAddresses::default()
+        );
+    }
+
+    #[test]
+    fn linux_ipv6_uses_physical_default_and_skips_tentative_and_ula() {
+        let routes = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000001 0 0 00000001 tun0\n00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 0 0 00000001 eth0";
+        let addresses = "26064700000000000000000000000001 01 40 00 00 tun0\nfd000000000000000000000000000000 02 40 00 00 eth0\n26064700000000000000000000000002 02 40 00 40 eth0\n26064700000000000000000000000003 02 40 00 00 eth0";
+        assert_eq!(
+            linux_ipv6(routes, addresses),
+            Some("2606:4700::3".parse().unwrap())
+        );
+        assert!(linux_ipv6("", addresses).is_none());
+        assert!(linux_ipv6(routes, "").is_none());
+    }
+
+    #[test]
+    fn linux_ipv4_routes_keep_physical_defaults_in_metric_order() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask\ntun0 00000000 0100000A 0003 0 0 1 00000000\neth1 00000000 0101A8C0 0003 0 0 200 00000000\neth0 00000000 0101A8C0 0003 0 0 100 00000000\neth2 00000000 0101A8C0 0203 0 0 10 00000000\neth3 00000000 0101A8C0 0003 0 0 10 00000080";
+        assert_eq!(linux_ipv4_interfaces(routes), ["eth0", "eth1"]);
+        assert!(linux_ipv4_interfaces("Iface Destination\nmalformed").is_empty());
+    }
+
+    #[test]
+    fn macos_ipv6_selects_physical_routes_and_usable_unicast() {
+        let routes = "default fe80::1%utun0 UGcI utun0\ndefault fe80::1%en2 UGcI en2\ndefault fe80::1%en0 UGc en0\ndefault fe80::1%en1 UGcR en1";
+        assert_eq!(macos_ipv6_interfaces(routes), ["en0", "en2"]);
+        let addresses = "inet6 fe80::1%en0 prefixlen 64\ninet6 fd00::1 prefixlen 64\ninet6 2606:4700::1 tentative\ninet6 2606:4700::2 prefixlen 64";
+        assert_eq!(
+            macos_ipv6_address(addresses),
+            Some("2606:4700::2".parse().unwrap())
+        );
+    }
+
     #[test]
     fn macos_ordinary_default_preserves_priority_without_loading_scoped_routes() {
         let expected = "192.0.2.10".parse::<IpAddr>().unwrap();
@@ -280,7 +489,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_skips_missing_interface_addresses_and_returns_none_without_candidates() {
         let expected = "198.51.100.3".parse::<IpAddr>().unwrap();
@@ -309,7 +517,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_failed_default_address_continues_to_scoped_routes() {
         let expected = "198.51.100.3".parse::<IpAddr>().unwrap();
@@ -323,7 +530,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_accepts_numbered_ethernet_and_wifi_not_virtual_devices() {
         for name in ["en0", "en1", "en7", "en12"] {
@@ -348,7 +554,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_tun_default_uses_physical_scoped_default_without_hardcoding_en0() {
         let routes = "Destination Gateway Flags Netif Expire\n\
@@ -363,14 +568,12 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_accepts_link_local_gateway_for_scoped_physical_default() {
         let routes = "default 169.254.1.1 UGScIg en0\n";
         assert_eq!(macos_scoped_interfaces(routes).next(), Some("en0"));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_rejects_invalid_and_non_scoped_default_routes() {
         let routes = "default\n\

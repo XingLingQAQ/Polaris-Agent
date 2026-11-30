@@ -16,7 +16,7 @@
 //! 出站 HTTPS 请求，每周期执行只会产生无意义的流量。
 //! 所有解析服务失败时有意静默发送 null 或 unknown；服务器将缺失值视为 Agent 无信息，正常上报仍可继续。
 
-use super::network_route::{physical_address, public_address};
+use super::network_route::{physical_addresses, public_address};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -51,14 +51,18 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Network identity follows the physical route; virtualization is local. / 网络身份使用真实网卡出口，虚拟化信息从本机读取。
 pub async fn collect() -> AgentExtras {
     let virtualization = detect_virtualization();
-    let source = tokio::task::spawn_blocking(physical_address)
+    let sources = tokio::task::spawn_blocking(physical_addresses)
         .await
         .unwrap_or_default();
+    let (v4, v6) = tokio::join!(
+        discover_family(sources.ipv4.map(IpAddr::V4)),
+        discover_family(sources.ipv6.map(IpAddr::V6))
+    );
     let mut net = NetExtras::default();
-    if let Some(source) = source {
-        let _ =
-            tokio::time::timeout(Duration::from_secs(20), collect_network(source, &mut net)).await;
+    for ip in [v4, v6].into_iter().flatten() {
+        apply_public_ip(&ip.to_string(), &mut net);
     }
+    let _ = tokio::time::timeout(Duration::from_secs(10), collect_geo(&mut net)).await;
 
     AgentExtras {
         public_ip: net.public_ip,
@@ -159,10 +163,16 @@ async fn real_addresses(client: &reqwest::Client, host: &str, source: IpAddr) ->
     Vec::new()
 }
 
-async fn collect_network(source: IpAddr, out: &mut NetExtras) {
-    let Ok(resolver) = http_client().build() else {
-        return;
-    };
+async fn discover_family(source: Option<IpAddr>) -> Option<IpAddr> {
+    let source = source?;
+    tokio::time::timeout(Duration::from_secs(20), collect_network(source))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn collect_network(source: IpAddr) -> Option<IpAddr> {
+    let resolver = http_client().build().ok()?;
     for (host, path) in [
         ("myip.ipip.net", "/json"),
         ("api64.ipify.org", "/?format=json"),
@@ -191,11 +201,21 @@ async fn collect_network(source: IpAddr, out: &mut NetExtras) {
             .and_then(|value| value.get("ip").or_else(|| value.pointer("/data/ip")))
             .and_then(serde_json::Value::as_str)
             .or_else(|| std::str::from_utf8(&bytes).ok());
-        if let Some(address) = ip.and_then(public_address) {
-            apply_public_ip(&address.to_string(), out);
-            break;
+        if let Some(address) = ip.and_then(|value| family_public_ip(value, source)) {
+            return Some(address);
         }
     }
+    None
+}
+
+fn family_public_ip(value: &str, source: IpAddr) -> Option<IpAddr> {
+    public_address(value).filter(|ip| ip.is_ipv4() == source.is_ipv4())
+}
+
+async fn collect_geo(out: &mut NetExtras) {
+    let Ok(resolver) = http_client().build() else {
+        return;
+    };
     let Some(address) = out
         .public_ip
         .as_deref()
@@ -418,6 +438,59 @@ fn classify_dmi(haystack: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_identity_rejects_a_response_from_the_other_family() {
+        let v4 = "192.168.1.1".parse().unwrap();
+        let v6 = "2606:4700::2".parse().unwrap();
+        assert_eq!(
+            family_public_ip("8.8.8.8", v4),
+            Some("8.8.8.8".parse().unwrap())
+        );
+        assert_eq!(
+            family_public_ip("2606:4700::1", v6),
+            Some("2606:4700::1".parse().unwrap())
+        );
+        assert!(family_public_ip("8.8.8.8", v6).is_none());
+        assert!(family_public_ip("2606:4700::1", v4).is_none());
+        for value in ["198.18.0.1", "fd00::1", "127.0.0.1", "fe80::1"] {
+            assert!(family_public_ip(value, v4).is_none() && family_public_ip(value, v6).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_source_skips_discovery() {
+        assert!(discover_family(None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ipv6_direct_client_binds_the_selected_source() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), "::1".parse::<IpAddr>().unwrap());
+            let mut request = [0; 1024];
+            stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let client = http_client()
+            .local_address("::1".parse::<IpAddr>().unwrap())
+            .resolve("identity.fixture", address)
+            .build()
+            .unwrap();
+        assert!(query_json(
+            &client,
+            &format!("http://identity.fixture:{}/", address.port())
+        )
+        .await
+        .is_some());
+        server.await.unwrap();
+    }
 
     #[test]
     fn geographic_results_must_match_the_discovered_ip() {

@@ -7,7 +7,7 @@ mod network_route;
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a live macOS TUN default plus physical scoped default"]
-fn live_tun_default_falls_back_to_physical_address() {
+fn live_tun_default_falls_back_to_physical_addresses() {
     let route = std::process::Command::new("/sbin/route")
         .args(["-n", "get", "default"])
         .output()
@@ -24,7 +24,9 @@ fn live_tun_default_falls_back_to_physical_address() {
         }),
         "live precondition: default must be TUN"
     );
-    let selected = network_route::physical_address();
+    let selected = network_route::physical_addresses()
+        .ipv4
+        .map(std::net::IpAddr::V4);
     let expected: std::net::IpAddr = std::env::var("POLARIS_EXPECTED_PHYSICAL_IPV4")
         .expect("set expected physical address from independent ipconfig check")
         .parse()
