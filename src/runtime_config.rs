@@ -19,6 +19,24 @@ pub struct RuntimeConfig {
     pub include_mounts: Vec<String>,
     pub exclude_mounts: Vec<String>,
     pub auto_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_public_ip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_geo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_system_meta: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_interfaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_mounts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_processes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_gpus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_sensors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_containers: Option<bool>,
 }
 
 impl RuntimeConfig {
@@ -31,6 +49,15 @@ impl RuntimeConfig {
             include_mounts: cfg.include_mounts.clone(),
             exclude_mounts: cfg.exclude_mounts.clone(),
             auto_update: cfg.auto_update && auto_update_supported(cfg),
+            collect_public_ip: Some(cfg.collect_public_ip),
+            collect_geo: Some(cfg.collect_geo),
+            collect_system_meta: Some(cfg.collect_system_meta),
+            collect_interfaces: Some(cfg.collect_interfaces),
+            collect_mounts: Some(cfg.collect_mounts),
+            collect_processes: Some(cfg.collect_processes),
+            collect_gpus: Some(cfg.collect_gpus),
+            collect_sensors: Some(cfg.collect_sensors),
+            collect_containers: Some(cfg.collect_containers),
         }
     }
 
@@ -66,6 +93,15 @@ impl RuntimeConfig {
         // Explicit CLI or environment settings take priority; remote updates must preserve their values.
         let locks = &cfg.runtime_overrides;
         let conflicts = [
+            (locks.collect_public_ip && self.collect_public_ip.is_some_and(|value| value != cfg.collect_public_ip), "collect_public_ip"),
+            (locks.collect_geo && self.collect_geo.is_some_and(|value| value != cfg.collect_geo), "collect_geo"),
+            (locks.collect_system_meta && self.collect_system_meta.is_some_and(|value| value != cfg.collect_system_meta), "collect_system_meta"),
+            (locks.collect_interfaces && self.collect_interfaces.is_some_and(|value| value != cfg.collect_interfaces), "collect_interfaces"),
+            (locks.collect_mounts && self.collect_mounts.is_some_and(|value| value != cfg.collect_mounts), "collect_mounts"),
+            (locks.collect_processes && self.collect_processes.is_some_and(|value| value != cfg.collect_processes), "collect_processes"),
+            (locks.collect_gpus && self.collect_gpus.is_some_and(|value| value != cfg.collect_gpus), "collect_gpus"),
+            (locks.collect_sensors && self.collect_sensors.is_some_and(|value| value != cfg.collect_sensors), "collect_sensors"),
+            (locks.collect_containers && self.collect_containers.is_some_and(|value| value != cfg.collect_containers), "collect_containers"),
             (locks.sample_interval && self.sample_interval_secs != current.sample_interval_secs, "sample_interval"),
             (locks.report_interval && self.report_interval_secs != current.report_interval_secs, "report_interval"),
             (locks.include_nics && !same_members(&self.include_nics, &current.include_nics), "include_nics"),
@@ -105,6 +141,16 @@ impl RuntimeConfig {
         if !locks.include_mounts { next.include_mounts = self.include_mounts.clone(); }
         if !locks.exclude_mounts { next.exclude_mounts = self.exclude_mounts.clone(); }
         next.auto_update = self.auto_update;
+        if let Some(value) = self.collect_public_ip { next.collect_public_ip = value; }
+        if let Some(value) = self.collect_geo { next.collect_geo = value; }
+        if let Some(value) = self.collect_system_meta { next.collect_system_meta = value; }
+        if let Some(value) = self.collect_interfaces { next.collect_interfaces = value; }
+        if let Some(value) = self.collect_mounts { next.collect_mounts = value; }
+        if let Some(value) = self.collect_processes { next.collect_processes = value; }
+        if let Some(value) = self.collect_gpus { next.collect_gpus = value; }
+        if let Some(value) = self.collect_sensors { next.collect_sensors = value; }
+        if let Some(value) = self.collect_containers { next.collect_containers = value; }
+
         Ok((next, document))
     }
 }
@@ -243,9 +289,9 @@ impl SyncState {
         client: &reqwest::Client,
         cfg: &mut Config,
         signals: &mpsc::Sender<Signal>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(desired) = self.exchange(client, cfg).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let outcome = async {
             let (next, document) = desired.config.prepare(cfg, &desired.revision)?;
@@ -269,7 +315,7 @@ impl SyncState {
             .err()
             .map(|error| format!("{error:#}").chars().take(256).collect());
         let _ = self.exchange(client, cfg).await;
-        outcome
+        outcome.map(|()| true)
     }
 }
 
@@ -286,6 +332,88 @@ struct Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ORIGINAL_CONFIG: &str = r#"{"sample_interval_secs":5,"report_interval_secs":60,"include_nics":[],"exclude_nics":[],"include_mounts":[],"exclude_mounts":[],"auto_update":false}"#;
+    const REVISION: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn old_seven_key_payload_retains_current_collection_and_security_settings() {
+        let mut cfg = crate::config::test_config();
+        cfg.collect_public_ip = false;
+        cfg.collect_geo = false;
+        cfg.collect_containers = true;
+        cfg.allow_probes = false;
+        cfg.allow_commands = false;
+        cfg.runtime_overrides.collect_public_ip = true;
+        let desired: RuntimeConfig = serde_json::from_str(ORIGINAL_CONFIG).unwrap();
+        assert!(desired.collect_public_ip.is_none() && desired.collect_containers.is_none());
+        let (next, _) = desired.prepare(&cfg, REVISION).unwrap();
+        assert_eq!(RuntimeConfig::current(&next), RuntimeConfig::current(&cfg));
+        assert!(!next.allow_probes && !next.allow_commands);
+        for field in ["allow_probes", "allow_commands"] {
+            let mut remote = serde_json::to_value(RuntimeConfig::current(&cfg)).unwrap();
+            remote[field] = json!(true);
+            let error = serde_json::from_value::<RuntimeConfig>(remote)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(field) && error.contains("unknown field"));
+        }
+    }
+
+    #[test]
+    fn each_collection_switch_rejects_locked_changes_and_persists_unlocked_changes() {
+        let mut cfg = crate::config::test_config();
+        cfg.allow_probes = false;
+        cfg.allow_commands = false;
+        let fields = [
+            "public_ip",
+            "geo",
+            "system_meta",
+            "interfaces",
+            "mounts",
+            "processes",
+            "gpus",
+            "sensors",
+            "containers",
+        ];
+        let original = serde_json::to_value(RuntimeConfig::current(&cfg)).unwrap();
+        for field in fields {
+            let name = format!("collect_{field}");
+            let mut changed = original.clone();
+            changed[&name] = json!(!original[&name].as_bool().unwrap());
+            let desired: RuntimeConfig = serde_json::from_value(changed.clone()).unwrap();
+            let lock = |cfg: &mut Config, value| match field {
+                "public_ip" => cfg.runtime_overrides.collect_public_ip = value,
+                "geo" => cfg.runtime_overrides.collect_geo = value,
+                "system_meta" => cfg.runtime_overrides.collect_system_meta = value,
+                "interfaces" => cfg.runtime_overrides.collect_interfaces = value,
+                "mounts" => cfg.runtime_overrides.collect_mounts = value,
+                "processes" => cfg.runtime_overrides.collect_processes = value,
+                "gpus" => cfg.runtime_overrides.collect_gpus = value,
+                "sensors" => cfg.runtime_overrides.collect_sensors = value,
+                "containers" => cfg.runtime_overrides.collect_containers = value,
+                _ => unreachable!(),
+            };
+            lock(&mut cfg, true);
+            assert_eq!(
+                desired.prepare(&cfg, REVISION).unwrap_err().to_string(),
+                format!("{name} is controlled by CLI or environment")
+            );
+            RuntimeConfig::current(&cfg)
+                .prepare(&cfg, REVISION)
+                .unwrap();
+            lock(&mut cfg, false);
+            let (next, document) = desired.prepare(&cfg, REVISION).unwrap();
+            assert_eq!(
+                serde_json::to_value(RuntimeConfig::current(&next)).unwrap(),
+                changed
+            );
+            assert!(!next.allow_probes && !next.allow_commands);
+            let document: Value = serde_json::from_slice(&document).unwrap();
+            assert_eq!(document[&name], changed[&name]);
+            assert!(document.get("allow_probes").is_none() && document.get("allow_commands").is_none());
+        }
+    }
 
     #[test]
     fn rejects_unknown_fields_and_unsafe_intervals() {
@@ -308,6 +436,7 @@ mod tests {
             include_nics: vec![], exclude_nics: vec![], include_mounts: vec![], exclude_mounts: vec![],
             auto_update: false, log_file: None, service_tier: None,
             config_path: path, runtime_overrides: Default::default(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             collect_gpus: false, collect_sensors: false, collect_containers: false, container_socket: None,
         }
     }
@@ -318,11 +447,13 @@ mod tests {
         getrandom::getrandom(&mut random).unwrap();
         let path = std::env::temp_dir().join(format!("polaris-hardware-runtime-{}.json", hex::encode(random)));
         let mut cfg = fixture_config(path);
+        cfg.allow_probes = false;
+        cfg.allow_commands = false;
         cfg.collect_gpus = false;
         cfg.collect_sensors = true;
         cfg.collect_containers = true;
         cfg.container_socket = Some("http://127.0.0.1:2375".into());
-        std::fs::write(&cfg.config_path, br#"{"endpoint":"https://example.test","token":"fixture","collect_gpus":false,"collect_sensors":true,"collect_containers":true,"container_socket":"http://127.0.0.1:2375"}"#).unwrap();
+        std::fs::write(&cfg.config_path, br#"{"endpoint":"https://example.test","token":"fixture","collect_gpus":false,"collect_sensors":true,"collect_containers":true,"container_socket":"http://127.0.0.1:2375","allow_probes":false,"allow_commands":false}"#).unwrap();
         let mut desired = RuntimeConfig::current(&cfg);
         desired.sample_interval_secs = 10;
         let (next, document) = desired.prepare(&cfg, "0123456789abcdef0123456789abcdef").unwrap();
@@ -330,11 +461,14 @@ mod tests {
         let document: Value = serde_json::from_slice(&document).unwrap();
         assert_eq!(document["collect_gpus"], false);
         assert_eq!(document["collect_sensors"], true);
+        assert!(!next.allow_probes && !next.allow_commands);
+        assert_eq!(document["allow_probes"], false);
+        assert_eq!(document["allow_commands"], false);
         assert!(next.collect_containers);
         assert_eq!(next.container_socket, cfg.container_socket);
         assert_eq!(document["collect_containers"], true);
         assert_eq!(document["container_socket"], "http://127.0.0.1:2375");
-        assert_eq!(serde_json::to_value(desired).unwrap().as_object().unwrap().len(), 7);
+        assert_eq!(serde_json::to_value(desired).unwrap().as_object().unwrap().len(), 16);
         std::fs::remove_file(&cfg.config_path).unwrap();
     }
 

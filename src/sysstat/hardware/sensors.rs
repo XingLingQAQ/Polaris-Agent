@@ -249,6 +249,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let reader = HardwareReader {
+            collect_gpus: true,
+            collect_sensors: true,
+            collect_containers: false,
             gpus: None,
             sensors: Some(rx),
             containers: None,

@@ -84,6 +84,9 @@ impl<T: Clone> Reading<T> {
 
 #[derive(Clone, Default)]
 pub struct HardwareReader {
+    collect_gpus: bool,
+    collect_sensors: bool,
+    collect_containers: bool,
     gpus: Option<watch::Receiver<Reading<GpuStats>>>,
     sensors: Option<watch::Receiver<Reading<SensorStats>>>,
     containers: Option<watch::Receiver<Reading<ContainerStats>>>,
@@ -91,12 +94,12 @@ pub struct HardwareReader {
 
 impl HardwareReader {
     pub fn apply(&self, snapshot: &mut super::SysSnapshot) {
-        snapshot.gpus = self.gpus.as_ref().and_then(|rx| rx.borrow().current());
-        snapshot.sensors = self.sensors.as_ref().and_then(|rx| rx.borrow().current());
-        snapshot.containers = self
+        snapshot.gpus = if self.collect_gpus { self.gpus.as_ref().and_then(|rx| rx.borrow().current()) } else { Some(Vec::new()) };
+        snapshot.sensors = if self.collect_sensors { self.sensors.as_ref().and_then(|rx| rx.borrow().current()) } else { Some(Vec::new()) };
+        snapshot.containers = if self.collect_containers { self
             .containers
             .as_ref()
-            .and_then(|rx| rx.borrow().current_with_max_age(Duration::from_secs(45)));
+            .and_then(|rx| rx.borrow().current_with_max_age(Duration::from_secs(45))) } else { Some(Vec::new()) };
     }
 }
 
@@ -108,7 +111,7 @@ pub struct HardwareTelemetry {
 impl HardwareTelemetry {
     pub fn start(collect_gpus: bool, collect_sensors: bool) -> Self {
         let mut telemetry = Self {
-            reader: HardwareReader::default(),
+            reader: HardwareReader { collect_gpus, collect_sensors, ..Default::default() },
             tasks: Vec::new(),
         };
         if collect_gpus && cfg!(any(target_os = "linux", target_os = "windows")) {
@@ -135,6 +138,7 @@ impl HardwareTelemetry {
     }
 
     pub fn with_containers(mut self, enabled: bool, socket: Option<&str>) -> Self {
+        self.reader.collect_containers = enabled;
         if enabled {
             let (tx, rx) = watch::channel(Reading::new());
             self.reader.containers = Some(rx);
@@ -191,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_collectors_start_no_tasks_and_emit_no_fields() {
+    fn disabled_collectors_start_no_tasks_and_clear_stored_fields() {
         let telemetry = HardwareTelemetry::start(false, false)
             .with_containers(false, Some("http://127.0.0.1:2375"));
         assert!(telemetry.tasks.is_empty());
@@ -199,9 +203,9 @@ mod tests {
         telemetry.reader().apply(&mut snapshot);
         let report = crate::rpc::protocol::build_report(&snapshot, 1, &[]);
         let json = serde_json::to_value(report).unwrap();
-        assert!(json["params"].get("gpus").is_none());
-        assert!(json["params"].get("sensors").is_none());
-        assert!(json["params"].get("containers").is_none());
+        assert_eq!(json["params"]["gpus"], serde_json::json!([]));
+        assert_eq!(json["params"]["sensors"], serde_json::json!([]));
+        assert_eq!(json["params"]["containers"], serde_json::json!([]));
     }
 
     #[test]

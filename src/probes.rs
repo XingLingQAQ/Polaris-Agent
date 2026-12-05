@@ -19,6 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, oneshot},
+    time::Instant as TokioInstant,
 };
 use url::Url;
 
@@ -35,9 +36,62 @@ const MAX_JOBS: usize = 4;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_QUEUE: usize = 128;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(120);
+const CONFIG_SYNC_ACTIVE_INTERVAL: Duration = Duration::from_secs(60);
+const CONFIG_SYNC_IDLE_INTERVAL: Duration = Duration::from_secs(120);
 const RESULT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 const UNSUPERVISED: &str = "refused: nothing supervises this agent, so exiting would stop monitoring until someone starts it by hand";
+
+#[derive(Default)]
+struct IdleBackoff {
+    consecutive_idle: u8,
+}
+
+impl IdleBackoff {
+    fn next_interval(&mut self, active: bool) -> Duration {
+        self.consecutive_idle = if active {
+            0
+        } else {
+            (self.consecutive_idle + 1).min(3)
+        };
+        match self.consecutive_idle {
+            0 | 1 => POLL_INTERVAL,
+            2 => IDLE_POLL_INTERVAL,
+            _ => MAX_IDLE_POLL_INTERVAL,
+        }
+    }
+}
+
+struct ConfigSyncSchedule {
+    next_config_sync: TokioInstant,
+    needs_active_interval: bool,
+}
+
+impl ConfigSyncSchedule {
+    fn new(now: TokioInstant) -> Self {
+        Self {
+            next_config_sync: now,
+            needs_active_interval: true,
+        }
+    }
+
+    fn success(&mut self, now: TokioInstant, changed: bool) {
+        let interval = if self.needs_active_interval || changed {
+            CONFIG_SYNC_ACTIVE_INTERVAL
+        } else {
+            CONFIG_SYNC_IDLE_INTERVAL
+        };
+        self.next_config_sync = now + interval;
+        self.needs_active_interval = false;
+    }
+
+    fn fail(&mut self, retry_at: TokioInstant) {
+        self.next_config_sync = retry_at;
+        self.needs_active_interval = true;
+    }
+}
 
 #[derive(Clone, Deserialize)]
 struct Job {
@@ -134,25 +188,40 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
         commands_url,
         command_rx,
     ));
-    let mut ticker = tokio::time::interval(POLL_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut polling = Retry::new(POLL_INTERVAL, Duration::from_secs(300));
     let mut config_retry = Retry::new(POLL_INTERVAL, Duration::from_secs(300));
     let mut configuration = crate::runtime_config::SyncState::new(&cfg);
+    let mut idle_backoff = IdleBackoff::default();
+    let now = TokioInstant::now();
+    let mut next_poll = now;
+    let mut config_schedule = ConfigSyncSchedule::new(now);
     loop {
-        ticker.tick().await;
-        if config_retry.ready() {
+        let next_poll_wake = next_poll.max(polling.deadline());
+        let next_config_wake = config_schedule.next_config_sync.max(config_retry.deadline());
+        let wake = if cfg.allow_probes { next_poll_wake.min(next_config_wake) } else { next_config_wake };
+        tokio::time::sleep_until(wake).await;
+        let mut config_changed = false;
+        if TokioInstant::now() >= config_schedule.next_config_sync && config_retry.ready() {
             match configuration
                 .synchronize(&control_client, &mut cfg, &signals)
                 .await
             {
-                Ok(()) => config_retry.success("configuration exchange"),
+                Ok(changed) => {
+                    config_changed = changed;
+                    config_retry.success("configuration exchange");
+                    let now = TokioInstant::now();
+                    config_schedule.success(now, changed);
+                    if changed {
+                        next_poll = next_poll.min(now + idle_backoff.next_interval(true));
+                    }
+                }
                 Err(error) => {
                     config_retry.fail(&error, "configuration exchange");
+                    config_schedule.fail(config_retry.deadline());
                 }
             }
         }
-        if !polling.ready() {
+        if !cfg.allow_probes || TokioInstant::now() < next_poll || !polling.ready() {
             continue;
         }
         let fetched = async {
@@ -183,7 +252,9 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
         // Worth stopping the jobs for: the batch belongs to the machine this
         // command is about to restart or replace.
         // 命令即将重启或替换本机，停止同批探测任务。
-        let superseded = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
+        let (command_count, superseded) = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
+        let active = !valid.is_empty() || command_count > 0 || config_changed;
+        next_poll = TokioInstant::now() + idle_backoff.next_interval(active);
         if superseded {
             continue;
         }
@@ -197,21 +268,23 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
     }
 }
 
-/// Runs this response's commands and reports whether one of them is ending the
-/// process, in which case the jobs in the same batch are pointless.
-/// 执行响应中的命令；若命令将结束进程，同批探测任务无需执行。
+/// Decoded command count and whether a command supersedes this batch's jobs.
+/// 返回解码命令数及命令是否使同批探测任务失效。
 async fn handle_commands(
     bytes: &[u8],
     results: &mpsc::Sender<PendingCommand>,
     signals: &mpsc::Sender<Signal>,
     cfg: &Config,
-) -> bool {
-    for command in commands::decode_commands(bytes) {
+) -> (usize, bool) {
+    if !cfg.allow_commands { return (0, false); }
+    let commands = commands::decode_commands(bytes);
+    let count = commands.len();
+    for command in commands {
         if run_command(&command, results, signals, cfg).await {
-            return true;
+            return (count, true);
         }
     }
-    false
+    (count, false)
 }
 
 async fn run_command(
@@ -220,6 +293,7 @@ async fn run_command(
     signals: &mpsc::Sender<Signal>,
     cfg: &Config,
 ) -> bool {
+    if !cfg.allow_commands { return false; }
     let (body, ends_process) = match command.action {
         Action::ReReport => match signals.send(Signal::ReReport).await {
             Ok(()) => (ack(command, "a fresh basicReport was requested"), false),
@@ -1022,6 +1096,150 @@ mod tests {
         net::TcpListener,
     };
 
+    #[tokio::test]
+    async fn disabled_commands_do_not_emit_receipts_or_signals() {
+        let mut cfg = crate::config::test_config();
+        cfg.allow_commands = false;
+        let (results, mut result_rx) = mpsc::channel(4);
+        let (signals, mut signal_rx) = mpsc::channel(4);
+        let bytes = br#"{"commands":[{"id":"1","lease_token":"lease","action":"re_report"},{"id":"2","lease_token":"lease","action":"upgrade"}]}"#;
+        assert_eq!(
+            handle_commands(bytes, &results, &signals, &cfg).await,
+            (0, false)
+        );
+        for action in [
+            Action::ReReport,
+            Action::Restart,
+            Action::Upgrade,
+            Action::CheckUpdate,
+        ] {
+            let command = Command {
+                id: "1".into(),
+                lease_token: "lease".into(),
+                action,
+            };
+            assert!(!run_command(&command, &results, &signals, &cfg).await);
+        }
+        assert!(result_rx.try_recv().is_err() && signal_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_probes_only_poll_configuration() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::test_config();
+        cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.allow_probes = false;
+        let (signals, _signal_rx) = mpsc::channel(1);
+        let running = tokio::spawn(run(cfg, signals));
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = vec![0; 8192];
+        let length = stream.read(&mut bytes).await.unwrap();
+        let request = String::from_utf8_lossy(&bytes[..length]);
+        assert!(
+            request.starts_with("POST /api/public/agent/config/fixture "),
+            "{request}"
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"runtime_config\":null}").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        running.abort();
+    }
+
+    #[test]
+    fn active_polls_keep_the_base_interval() {
+        let mut backoff = IdleBackoff::default();
+        for _ in 0..4 {
+            assert_eq!(backoff.next_interval(true), POLL_INTERVAL);
+            assert_eq!(backoff.consecutive_idle, 0);
+        }
+    }
+
+    #[test]
+    fn idle_polls_back_off_only_after_the_first_empty_poll() {
+        let mut backoff = IdleBackoff::default();
+        for interval in [
+            POLL_INTERVAL,
+            IDLE_POLL_INTERVAL,
+            MAX_IDLE_POLL_INTERVAL,
+            MAX_IDLE_POLL_INTERVAL,
+            MAX_IDLE_POLL_INTERVAL,
+        ] {
+            assert_eq!(backoff.next_interval(false), interval);
+        }
+        assert_eq!(backoff.consecutive_idle, 3);
+    }
+
+    #[test]
+    fn jobs_commands_and_config_changes_reset_idle_polling() {
+        for (has_jobs, has_commands, config_changed) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut backoff = IdleBackoff::default();
+            for _ in 0..3 {
+                backoff.next_interval(false);
+            }
+            let active = has_jobs || has_commands || config_changed;
+            assert_eq!(backoff.next_interval(active), POLL_INTERVAL);
+            assert_eq!(backoff.consecutive_idle, 0);
+            assert_eq!(backoff.next_interval(false), POLL_INTERVAL);
+            assert_eq!(backoff.next_interval(false), IDLE_POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn config_sync_starts_immediately_then_settles_at_the_idle_interval() {
+        let now = TokioInstant::now();
+        let mut schedule = ConfigSyncSchedule::new(now);
+        assert_eq!(schedule.next_config_sync, now);
+        schedule.success(now, false);
+        assert_eq!(schedule.next_config_sync, now + CONFIG_SYNC_ACTIVE_INTERVAL);
+        for _ in 0..3 {
+            let now = schedule.next_config_sync;
+            schedule.success(now, false);
+            assert_eq!(schedule.next_config_sync, now + CONFIG_SYNC_IDLE_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn config_changes_restore_the_active_sync_interval() {
+        let now = TokioInstant::now();
+        let mut schedule = ConfigSyncSchedule::new(now);
+        schedule.success(now, false);
+        schedule.success(schedule.next_config_sync, false);
+        for _ in 0..2 {
+            let now = schedule.next_config_sync;
+            schedule.success(now, true);
+            assert_eq!(schedule.next_config_sync, now + CONFIG_SYNC_ACTIVE_INTERVAL);
+        }
+        let now = schedule.next_config_sync;
+        schedule.success(now, false);
+        assert_eq!(schedule.next_config_sync, now + CONFIG_SYNC_IDLE_INTERVAL);
+    }
+
+    #[test]
+    fn config_retry_preserves_its_deadline_then_restores_the_active_interval() {
+        let now = TokioInstant::now();
+        let mut schedule = ConfigSyncSchedule::new(now);
+        schedule.success(now, false);
+        schedule.success(schedule.next_config_sync, false);
+        let retry_at = schedule.next_config_sync + Duration::from_secs(300);
+        schedule.fail(retry_at);
+        assert_eq!(schedule.next_config_sync, retry_at);
+        schedule.success(retry_at, false);
+        assert_eq!(schedule.next_config_sync, retry_at + CONFIG_SYNC_ACTIVE_INTERVAL);
+        let now = schedule.next_config_sync;
+        schedule.success(now, false);
+        assert_eq!(schedule.next_config_sync, now + CONFIG_SYNC_IDLE_INTERVAL);
+    }
+
     async fn fixture(response: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1462,6 +1680,7 @@ mod tests {
 
             config_path: std::path::PathBuf::from("unused"),
             runtime_overrides: Default::default(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             collect_gpus: false,
             collect_sensors: false,
             collect_containers: false,

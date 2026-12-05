@@ -28,10 +28,7 @@ pub struct AgentExtras {
     pub public_ipv6: Option<String>,
     pub isp: Option<String>,
     pub region: Option<String>,
-    /// "physical" | "kvm" | "vmware" | "virtualbox" | "hyperv" | "xen"
-    /// | "docker" | "unknown". Always present.
-    /// 虚拟化类型，始终存在；取值见上方列表。
-    pub virtualization: String,
+    pub virtualization: Option<String>,
 }
 
 impl AgentExtras {
@@ -41,7 +38,7 @@ impl AgentExtras {
             public_ipv6: None,
             isp: None,
             region: None,
-            virtualization: detect_virtualization(),
+            virtualization: Some(detect_virtualization()),
         }
     }
 }
@@ -49,8 +46,53 @@ impl AgentExtras {
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Network identity follows the physical route; virtualization is local. / 网络身份使用真实网卡出口，虚拟化信息从本机读取。
-pub async fn collect() -> AgentExtras {
-    let virtualization = detect_virtualization();
+pub async fn collect(cfg: &crate::config::Config) -> AgentExtras {
+    collect_with(
+        cfg.collect_public_ip,
+        cfg.collect_geo,
+        cfg.collect_system_meta,
+        discover_network(),
+        |mut net| async {
+            let _ = tokio::time::timeout(Duration::from_secs(10), collect_geo(&mut net)).await;
+            net
+        },
+        detect_virtualization,
+    )
+    .await
+}
+
+async fn collect_with<D, G, F>(
+    public_ip: bool,
+    geo: bool,
+    system_meta: bool,
+    discover: D,
+    geolocate: G,
+    virtualize: impl FnOnce() -> String,
+) -> AgentExtras
+where
+    D: std::future::Future<Output = NetExtras>,
+    G: FnOnce(NetExtras) -> F,
+    F: std::future::Future<Output = NetExtras>,
+{
+    let virtualization = system_meta.then(virtualize);
+    let mut net = if public_ip {
+        discover.await
+    } else {
+        NetExtras::default()
+    };
+    if public_ip && geo {
+        net = geolocate(net).await;
+    }
+    AgentExtras {
+        public_ip: net.public_ip,
+        public_ipv6: net.public_ipv6,
+        isp: net.isp,
+        region: net.region,
+        virtualization,
+    }
+}
+
+async fn discover_network() -> NetExtras {
     let sources = tokio::task::spawn_blocking(physical_addresses)
         .await
         .unwrap_or_default();
@@ -62,15 +104,7 @@ pub async fn collect() -> AgentExtras {
     for ip in [v4, v6].into_iter().flatten() {
         apply_public_ip(&ip.to_string(), &mut net);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(10), collect_geo(&mut net)).await;
-
-    AgentExtras {
-        public_ip: net.public_ip,
-        public_ipv6: net.public_ipv6,
-        isp: net.isp,
-        region: net.region,
-        virtualization,
-    }
+    net
 }
 
 #[derive(Default)]
@@ -439,6 +473,63 @@ fn classify_dmi(haystack: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn disabled_network_collection_sends_no_http_requests() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 1024];
+                stream.read(&mut bytes).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = http_client().build().unwrap();
+        for (public_ip, geo, expected) in [
+            (false, true, 0),
+            (false, false, 0),
+            (true, false, 1),
+            (true, true, 2),
+        ] {
+            requests.store(0, Ordering::SeqCst);
+            let discovery = async {
+                query_json(&client, &url).await.unwrap();
+                NetExtras {
+                    public_ip: Some("8.8.8.8".into()),
+                    ..Default::default()
+                }
+            };
+            let geolocate = |mut net: NetExtras| async {
+                query_json(&client, &url).await.unwrap();
+                net.isp = Some("fixture".into());
+                net.region = Some("US".into());
+                net
+            };
+            let extras = collect_with(public_ip, geo, false, discovery, geolocate, || {
+                panic!("metadata collection disabled")
+            })
+            .await;
+            assert_eq!(requests.load(Ordering::SeqCst), expected);
+            assert_eq!(extras.public_ip.is_some(), public_ip);
+            assert_eq!(extras.isp.is_some(), public_ip && geo);
+            assert_eq!(extras.region.is_some(), public_ip && geo);
+            assert!(extras.virtualization.is_none());
+        }
+        server.abort();
+    }
+
     #[test]
     fn public_identity_rejects_a_response_from_the_other_family() {
         let v4 = "192.168.1.1".parse().unwrap();
@@ -545,7 +636,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses public IP discovery services"]
     async fn live_physical_network_identity() {
-        let extras = collect().await;
+        let extras = collect(&crate::config::test_config()).await;
         assert!(extras.public_ip.is_some() || extras.public_ipv6.is_some());
         assert!(extras.region.is_some());
         println!(

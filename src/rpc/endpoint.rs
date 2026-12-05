@@ -117,6 +117,7 @@ mod tests {
 
             config_path: std::path::PathBuf::from("config.json"),
             runtime_overrides: Default::default(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             collect_gpus: false, collect_sensors: false, collect_containers: false, container_socket: None,
         }
     }

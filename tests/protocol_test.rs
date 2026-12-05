@@ -48,7 +48,7 @@ fn rpc_envelope_has_jsonrpc_2_0() {
 
 #[test]
 fn basic_report_envelope() {
-    let req = build_basic_report(&AgentExtras::default(), "ws", 60).expect("basicReport");
+    let req = build_basic_report(&AgentExtras::default(), "ws", &config()).expect("basicReport");
     let v = value_of(&req);
     assert_eq!(v["jsonrpc"], "2.0");
     assert_eq!(v["id"], json!(1));
@@ -86,7 +86,7 @@ fn basic_report_envelope() {
 /// 能力列表须精确匹配：缺少或多报能力都会造成服务端错误地分配或拒绝工作。
 #[test]
 fn basic_report_carries_the_transport() {
-    let ws = value_of(&build_basic_report(&AgentExtras::default(), "ws", 60).unwrap());
+    let ws = value_of(&build_basic_report(&AgentExtras::default(), "ws", &config()).unwrap());
     assert_eq!(ws["params"]["transport"], "ws");
     assert_eq!(
         ws["params"]["capabilities"],
@@ -110,6 +110,7 @@ fn basic_report_carries_the_transport() {
                 "probe_websocket",
                 "commands",
                 "config_v1",
+                "telemetry_config_v1",
                 "probe_icmp"
             ])
         } else {
@@ -131,12 +132,13 @@ fn basic_report_carries_the_transport() {
                 "probe_tls",
                 "probe_websocket",
                 "commands",
-                "config_v1"
+                "config_v1",
+                "telemetry_config_v1"
             ])
         }
     );
 
-    let http = value_of(&build_basic_report(&AgentExtras::default(), "http", 60).unwrap());
+    let http = value_of(&build_basic_report(&AgentExtras::default(), "http", &config()).unwrap());
     assert_eq!(http["params"]["transport"], "http");
 }
 
@@ -394,4 +396,15 @@ fn report_serialises_empty_interfaces_and_mounts_as_null() {
     let p = &v["params"];
     assert!(p["interfaces"].is_null(), "empty interfaces must be null");
     assert!(p["mounts"].is_null(), "empty mounts must be null");
+}
+
+fn config() -> polaris_agent::config::Config {
+    polaris_agent::config::Config {
+        endpoint: "https://example.test".into(), token: "fixture".into(),
+        sample_interval_secs: 5, report_interval_secs: 60, report_interval_explicit: false,
+        insecure: false, include_nics: vec![], exclude_nics: vec![], include_mounts: vec![], exclude_mounts: vec![],
+        auto_update: false, log_file: None, service_tier: None, config_path: "unused".into(), runtime_overrides: Default::default(),
+        collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true,
+        collect_gpus: true, collect_sensors: true, collect_containers: false, container_socket: None, allow_probes: true, allow_commands: true,
+    }
 }

@@ -71,12 +71,53 @@ pub struct CliArgs {
     #[arg(long, env = "POLARIS_AGENT_AUTO_UPDATE", num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true)]
     pub auto_update: Option<bool>,
 
-    #[arg(long, env = "POLARIS_AGENT_COLLECT_GPUS", num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, help = "Collect NVIDIA GPU telemetry when available")]
+    #[arg(long, global = true, help = "Disable optional telemetry unless explicitly enabled by --collect-*")]
+    pub privacy_minimal: bool,
+
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_public_ip")]
+    pub collect_public_ip: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_public_ip: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_geo")]
+    pub collect_geo: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_geo: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_system_meta")]
+    pub collect_system_meta: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_system_meta: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_interfaces")]
+    pub collect_interfaces: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_interfaces: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_mounts")]
+    pub collect_mounts: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_mounts: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_processes")]
+    pub collect_processes: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_processes: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_gpus", help = "Collect NVIDIA GPU telemetry when available")]
     pub collect_gpus: Option<bool>,
-    #[arg(long, env = "POLARIS_AGENT_COLLECT_SENSORS", num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, help = "Collect Linux hwmon temperatures when available")]
+    #[arg(long, global = true)]
+    pub no_gpus: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_sensors", help = "Collect Linux hwmon temperatures when available")]
     pub collect_sensors: Option<bool>,
-    #[arg(long, env = "POLARIS_AGENT_COLLECT_CONTAINERS", num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, help = "Enable read-only container telemetry (off by default)")]
+    #[arg(long, global = true)]
+    pub no_sensors: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_containers", help = "Enable read-only container telemetry (off by default)")]
     pub collect_containers: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_containers: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_probes")]
+    pub allow_probes: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_probes: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, global = true, conflicts_with = "no_commands")]
+    pub allow_commands: Option<bool>,
+    #[arg(long, global = true)]
+    pub no_commands: bool,
     #[arg(long, env = "POLARIS_AGENT_CONTAINER_SOCKET", global = true, help = "Container Unix socket path or read-only HTTP proxy origin")]
     pub container_socket: Option<String>,
 }
@@ -85,6 +126,14 @@ pub struct CliArgs {
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
+    collect_public_ip: Option<bool>,
+    collect_geo: Option<bool>,
+    collect_system_meta: Option<bool>,
+    collect_interfaces: Option<bool>,
+    collect_mounts: Option<bool>,
+    collect_processes: Option<bool>,
+    allow_probes: Option<bool>,
+    allow_commands: Option<bool>,
     endpoint: Option<String>,
     token: Option<String>,
     sample_interval: Option<u64>,
@@ -107,6 +156,15 @@ struct FileConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeOverrides {
+    pub collect_public_ip: bool,
+    pub collect_geo: bool,
+    pub collect_system_meta: bool,
+    pub collect_interfaces: bool,
+    pub collect_mounts: bool,
+    pub collect_processes: bool,
+    pub collect_gpus: bool,
+    pub collect_sensors: bool,
+    pub collect_containers: bool,
     pub sample_interval: bool,
     pub report_interval: bool,
     pub include_nics: bool,
@@ -120,6 +178,14 @@ pub struct RuntimeOverrides {
 /// 合并配置来源后供采样、上报和服务管理使用的参数。
 /// Merged configuration for sampling, reporting, and service management.
 pub struct Config {
+    pub collect_public_ip: bool,
+    pub collect_geo: bool,
+    pub collect_system_meta: bool,
+    pub collect_interfaces: bool,
+    pub collect_mounts: bool,
+    pub collect_processes: bool,
+    pub allow_probes: bool,
+    pub allow_commands: bool,
     pub endpoint: String,
     pub token: String,
     pub sample_interval_secs: u64,
@@ -141,6 +207,32 @@ pub struct Config {
     pub service_tier: Option<String>,
     pub config_path: PathBuf,
     pub runtime_overrides: RuntimeOverrides,
+}
+
+fn resolve_switch(
+    cli: Option<bool>,
+    disabled: bool,
+    minimal: bool,
+    env_name: &str,
+    file: Option<bool>,
+    default: bool,
+) -> Result<(bool, bool)> {
+    if let Some(value) = cli {
+        return Ok((value, true));
+    }
+    if disabled || minimal {
+        return Ok((false, true));
+    }
+    match env::var(env_name) {
+        Ok(value) => Ok((
+            value
+                .parse()
+                .with_context(|| format!("{env_name} must be true or false"))?,
+            true,
+        )),
+        Err(env::VarError::NotPresent) => Ok((file.unwrap_or(default), false)),
+        Err(error) => Err(error).with_context(|| format!("cannot read {env_name}")),
+    }
 }
 
 fn resolve_auto_update(cli_or_env: Option<bool>, file: Option<bool>) -> bool {
@@ -165,7 +257,28 @@ impl Config {
             None
         })?;
 
+        let (collect_public_ip, lock_public_ip) = resolve_switch(args.collect_public_ip, args.no_public_ip, args.privacy_minimal, "POLARIS_AGENT_COLLECT_PUBLIC_IP", file_cfg.collect_public_ip, true)?;
+        let (collect_geo, lock_geo) = resolve_switch(args.collect_geo, args.no_geo, args.privacy_minimal, "POLARIS_AGENT_COLLECT_GEO", file_cfg.collect_geo, true)?;
+        let (collect_system_meta, lock_system_meta) = resolve_switch(args.collect_system_meta, args.no_system_meta, args.privacy_minimal, "POLARIS_AGENT_COLLECT_SYSTEM_META", file_cfg.collect_system_meta, true)?;
+        let (collect_interfaces, lock_interfaces) = resolve_switch(args.collect_interfaces, args.no_interfaces, args.privacy_minimal, "POLARIS_AGENT_COLLECT_INTERFACES", file_cfg.collect_interfaces, true)?;
+        let (collect_mounts, lock_mounts) = resolve_switch(args.collect_mounts, args.no_mounts, args.privacy_minimal, "POLARIS_AGENT_COLLECT_MOUNTS", file_cfg.collect_mounts, true)?;
+        let (collect_processes, lock_processes) = resolve_switch(args.collect_processes, args.no_processes, args.privacy_minimal, "POLARIS_AGENT_COLLECT_PROCESSES", file_cfg.collect_processes, true)?;
+        let (collect_gpus, lock_gpus) = resolve_switch(args.collect_gpus, args.no_gpus, args.privacy_minimal, "POLARIS_AGENT_COLLECT_GPUS", file_cfg.collect_gpus, true)?;
+        let (collect_sensors, lock_sensors) = resolve_switch(args.collect_sensors, args.no_sensors, args.privacy_minimal, "POLARIS_AGENT_COLLECT_SENSORS", file_cfg.collect_sensors, true)?;
+        let (collect_containers, lock_containers) = resolve_switch(args.collect_containers, args.no_containers, args.privacy_minimal, "POLARIS_AGENT_COLLECT_CONTAINERS", file_cfg.collect_containers, false)?;
+        let (allow_probes, _) = resolve_switch(args.allow_probes, args.no_probes, false, "POLARIS_AGENT_ALLOW_PROBES", file_cfg.allow_probes, true)?;
+        let (allow_commands, _) = resolve_switch(args.allow_commands, args.no_commands, false, "POLARIS_AGENT_ALLOW_COMMANDS", file_cfg.allow_commands, true)?;
+
         let runtime_overrides = RuntimeOverrides {
+            collect_public_ip: lock_public_ip,
+            collect_geo: lock_geo,
+            collect_system_meta: lock_system_meta,
+            collect_interfaces: lock_interfaces,
+            collect_mounts: lock_mounts,
+            collect_processes: lock_processes,
+            collect_gpus: lock_gpus,
+            collect_sensors: lock_sensors,
+            collect_containers: lock_containers,
             sample_interval: args.sample_interval.is_some() || env::var("POLARIS_AGENT_SAMPLE_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).is_some(),
             report_interval: args.report_interval.is_some() || env::var("POLARIS_AGENT_REPORT_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).is_some(),
             include_nics: args.include_nics.is_some() || env::var("POLARIS_AGENT_INCLUDE_NICS").is_ok(),
@@ -255,9 +368,17 @@ impl Config {
             include_mounts,
             exclude_mounts,
             auto_update,
-            collect_gpus: args.collect_gpus.or(file_cfg.collect_gpus).unwrap_or(true),
-            collect_sensors: args.collect_sensors.or(file_cfg.collect_sensors).unwrap_or(true),
-            collect_containers: args.collect_containers.or(file_cfg.collect_containers).unwrap_or(false),
+            collect_public_ip,
+            collect_geo,
+            collect_system_meta,
+            collect_interfaces,
+            collect_mounts,
+            collect_processes,
+            allow_probes,
+            allow_commands,
+            collect_gpus,
+            collect_sensors,
+            collect_containers,
             container_socket,
             log_file: args.log_file.or(file_cfg.log_file),
             service_tier: file_cfg.service_tier,
@@ -378,6 +499,188 @@ fn validate_intervals(sample: u64, report: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    const COLLECTION_FIELDS: [&str; 9] = [
+        "public_ip",
+        "geo",
+        "system_meta",
+        "interfaces",
+        "mounts",
+        "processes",
+        "gpus",
+        "sensors",
+        "containers",
+    ];
+
+    fn telemetry_values(cfg: &Config) -> [(bool, bool); 9] {
+        [
+            (
+                cfg.collect_public_ip,
+                cfg.runtime_overrides.collect_public_ip,
+            ),
+            (cfg.collect_geo, cfg.runtime_overrides.collect_geo),
+            (
+                cfg.collect_system_meta,
+                cfg.runtime_overrides.collect_system_meta,
+            ),
+            (
+                cfg.collect_interfaces,
+                cfg.runtime_overrides.collect_interfaces,
+            ),
+            (cfg.collect_mounts, cfg.runtime_overrides.collect_mounts),
+            (
+                cfg.collect_processes,
+                cfg.runtime_overrides.collect_processes,
+            ),
+            (cfg.collect_gpus, cfg.runtime_overrides.collect_gpus),
+            (cfg.collect_sensors, cfg.runtime_overrides.collect_sensors),
+            (
+                cfg.collect_containers,
+                cfg.runtime_overrides.collect_containers,
+            ),
+        ]
+    }
+
+    fn load_switches(document: serde_json::Value, flags: &[&str]) -> Config {
+        let mut random = [0; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/optional-telemetry/test-data");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{}.json", hex::encode(random)));
+        let mut document = document;
+        document["endpoint"] = serde_json::json!("https://example.test");
+        document["token"] = serde_json::json!("fixture");
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let mut argv = vec!["polaris-agent", "run", "--config", path.to_str().unwrap()];
+        argv.extend_from_slice(flags);
+        let cfg = Config::from_args(CliArgs::try_parse_from(argv).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn every_collection_switch_supports_file_cli_and_local_locks() {
+        let defaults = load_switches(serde_json::json!({}), &[]);
+        for (index, (value, locked)) in telemetry_values(&defaults).into_iter().enumerate() {
+            assert_eq!(value, index != 8);
+            assert!(!locked);
+        }
+        assert!(defaults.allow_probes && defaults.allow_commands);
+        for (index, field) in COLLECTION_FIELDS.iter().enumerate() {
+            for value in [false, true] {
+                let key = format!("collect_{field}");
+                let mut document = serde_json::json!({});
+                document[&key] = serde_json::json!(value);
+                let from_file = load_switches(document.clone(), &[]);
+                assert_eq!(telemetry_values(&from_file)[index], (value, false));
+                let flag = format!("--collect-{}={}", field.replace('_', "-"), !value);
+                let from_cli = load_switches(document, &[&flag]);
+                assert_eq!(telemetry_values(&from_cli)[index], (!value, true));
+            }
+            let negative = format!("--no-{}", field.replace('_', "-"));
+            assert_eq!(
+                telemetry_values(&load_switches(serde_json::json!({}), &[&negative]))[index],
+                (false, true)
+            );
+        }
+        let cfg = load_switches(
+            serde_json::json!({"allow_probes":false,"allow_commands":false}),
+            &[],
+        );
+        assert!(!cfg.allow_probes && !cfg.allow_commands);
+        let cfg = load_switches(
+            serde_json::json!({"allow_probes":true,"allow_commands":true}),
+            &["--no-probes", "--no-commands"],
+        );
+        assert!(!cfg.allow_probes && !cfg.allow_commands);
+    }
+
+    #[test]
+    fn privacy_minimal_locks_all_nine_with_order_independent_cli_exceptions() {
+        let mut document = serde_json::json!({});
+        for field in COLLECTION_FIELDS {
+            document[format!("collect_{field}")] = serde_json::json!(true);
+        }
+        assert_eq!(
+            telemetry_values(&load_switches(document.clone(), &["--privacy-minimal"])),
+            [(false, true); 9]
+        );
+        for (index, field) in COLLECTION_FIELDS.iter().enumerate() {
+            let positive = format!("--collect-{}", field.replace('_', "-"));
+            for flags in [
+                ["--privacy-minimal", positive.as_str()],
+                [positive.as_str(), "--privacy-minimal"],
+            ] {
+                let cfg = load_switches(document.clone(), &flags);
+                for (other, pair) in telemetry_values(&cfg).into_iter().enumerate() {
+                    assert_eq!(pair, (other == index, true));
+                }
+                assert!(cfg.allow_probes && cfg.allow_commands);
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_environment_fixture() {
+        let Ok(value) = env::var("POLARIS_TELEMETRY_ENV_TEST") else {
+            return;
+        };
+        let value: bool = value.parse().unwrap();
+        let mut document = serde_json::json!({"allow_probes":!value,"allow_commands":!value});
+        for field in COLLECTION_FIELDS {
+            document[format!("collect_{field}")] = serde_json::json!(!value);
+        }
+        let cfg = load_switches(document.clone(), &[]);
+        assert_eq!(telemetry_values(&cfg), [(value, true); 9]);
+        assert_eq!((cfg.allow_probes, cfg.allow_commands), (value, value));
+        let cfg = load_switches(document.clone(), &["--privacy-minimal"]);
+        assert_eq!(telemetry_values(&cfg), [(false, true); 9]);
+        for (index, field) in COLLECTION_FIELDS.iter().enumerate() {
+            let positive = format!("--collect-{}={}", field.replace('_', "-"), !value);
+            assert_eq!(
+                telemetry_values(&load_switches(document.clone(), &[&positive]))[index],
+                (!value, true)
+            );
+            let negative = format!("--no-{}", field.replace('_', "-"));
+            assert_eq!(
+                telemetry_values(&load_switches(document.clone(), &[&negative]))[index],
+                (false, true)
+            );
+        }
+        let cfg = load_switches(document, &["--no-probes", "--no-commands"]);
+        assert!(!cfg.allow_probes && !cfg.allow_commands);
+    }
+
+    #[test]
+    fn telemetry_environment_overrides_file_but_never_cli_or_privacy_preset() {
+        for value in ["true", "false"] {
+            let mut command = std::process::Command::new(env::current_exe().unwrap());
+            command
+                .args(["--exact", "config::tests::telemetry_environment_fixture"])
+                .env("POLARIS_TELEMETRY_ENV_TEST", value)
+                .env("POLARIS_AGENT_ALLOW_PROBES", value)
+                .env("POLARIS_AGENT_ALLOW_COMMANDS", value);
+            for field in COLLECTION_FIELDS {
+                command.env(
+                    format!("POLARIS_AGENT_COLLECT_{}", field.to_uppercase()),
+                    value,
+                );
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
     #[test]
     fn runtime_overrides_follow_explicit_cli_values() {
         let mut random = [0u8; 16];
@@ -471,7 +774,7 @@ mod tests {
     fn container_environment_fixture() {
         if env::var("POLARIS_CONTAINER_ENV_TEST").is_err() { return; }
         let args = CliArgs::try_parse_from(["polaris-agent", "run"]).unwrap();
-        assert_eq!(args.collect_containers, Some(true));
+        assert!(resolve_switch(args.collect_containers, args.no_containers, args.privacy_minimal, "POLARIS_AGENT_COLLECT_CONTAINERS", None, false).unwrap().0);
         assert_eq!(args.container_socket.as_deref(), Some("http://127.0.0.1:2375"));
         let args = CliArgs::try_parse_from(["polaris-agent", "run", "--collect-containers=false", "--container-socket=/var/run/docker.sock"]).unwrap();
         assert_eq!(args.collect_containers, Some(false));
@@ -560,5 +863,38 @@ mod tests {
         assert!(validate_intervals(5, 180).is_ok());
         assert!(validate_intervals(10, 5).is_err());
         assert!(validate_intervals(5, 1801).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    Config {
+        endpoint: "https://example.test".into(),
+        token: "fixture".into(),
+        sample_interval_secs: 5,
+        report_interval_secs: 60,
+        report_interval_explicit: false,
+        insecure: false,
+        include_nics: vec![],
+        exclude_nics: vec![],
+        include_mounts: vec![],
+        exclude_mounts: vec![],
+        auto_update: false,
+        log_file: None,
+        service_tier: None,
+        config_path: "unused".into(),
+        runtime_overrides: Default::default(),
+        collect_public_ip: true,
+        collect_geo: true,
+        collect_system_meta: true,
+        collect_interfaces: true,
+        collect_mounts: true,
+        collect_processes: true,
+        collect_gpus: true,
+        collect_sensors: true,
+        collect_containers: false,
+        container_socket: None,
+        allow_probes: true,
+        allow_commands: true,
     }
 }

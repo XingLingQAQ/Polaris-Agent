@@ -26,6 +26,9 @@ use sysinfo::{Disks, Networks, System};
 /// 有状态采样器：保留先前的网络计数器，按采样间隔计算字节/秒速率。
 pub struct Sampler {
     sys: System,
+    collect_interfaces: bool,
+    collect_mounts: bool,
+    collect_processes: bool,
     load: load::LoadSampler,
     disks: Disks,
     networks: Networks,
@@ -47,36 +50,30 @@ struct NetCounters {
 
 impl Sampler {
     pub fn new(interval_secs: u64) -> Self {
-        Self::build(interval_secs, &[], &[], &[], &[])
+        Self::build(interval_secs, None)
     }
 
     pub fn with_config(interval_secs: u64, cfg: &crate::config::Config) -> Self {
-        Self::build(
-            interval_secs,
-            &cfg.include_nics,
-            &cfg.exclude_nics,
-            &cfg.include_mounts,
-            &cfg.exclude_mounts,
-        )
+        Self::build(interval_secs, Some(cfg))
     }
 
-    fn build(
-        interval_secs: u64,
-        include_nics: &[String],
-        exclude_nics: &[String],
-        include_mounts: &[String],
-        exclude_mounts: &[String],
-    ) -> Self {
-        let mut sys = System::new_all();
+    fn build(interval_secs: u64, cfg: Option<&crate::config::Config>) -> Self {
+        let mut sys = System::new();
+        let collect_processes = cfg.is_none_or(|cfg| cfg.collect_processes);
         // Warm-up: first refresh sets baselines; cpu_usage needs two samples
         // to be meaningful — we do the first one here and the loop's refresh
         // will land at least one tick later.
         // 首次刷新建立基线；CPU 使用率需要两次采样，循环中的下一次刷新至少间隔一个周期。
-        sys.refresh_all();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        if collect_processes { sys.refresh_processes(); }
         let networks = Networks::new_with_refreshed_list();
         let disks = Disks::new_with_refreshed_list();
         Self {
             sys,
+            collect_interfaces: cfg.is_none_or(|cfg| cfg.collect_interfaces),
+            collect_mounts: cfg.is_none_or(|cfg| cfg.collect_mounts),
+            collect_processes,
             load: load::LoadSampler::default(),
             disks,
             networks,
@@ -84,17 +81,19 @@ impl Sampler {
             last_net_per_nic: HashMap::new(),
             last_tick: None,
             interval: Duration::from_secs(interval_secs.max(1)),
-            include_nics: include_nics.to_vec(),
-            exclude_nics: exclude_nics.to_vec(),
-            include_mounts: include_mounts.to_vec(),
-            exclude_mounts: exclude_mounts.to_vec(),
+            include_nics: cfg.map(|cfg| cfg.include_nics.clone()).unwrap_or_default(),
+            exclude_nics: cfg.map(|cfg| cfg.exclude_nics.clone()).unwrap_or_default(),
+            include_mounts: cfg.map(|cfg| cfg.include_mounts.clone()).unwrap_or_default(),
+            exclude_mounts: cfg.map(|cfg| cfg.exclude_mounts.clone()).unwrap_or_default(),
         }
     }
 
     /// Refresh all metrics and return a snapshot. Called once per interval.
     /// 刷新全部指标并返回快照，每个采样间隔调用一次。
     pub fn capture(&mut self) -> SysSnapshot {
-        self.sys.refresh_all();
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        if self.collect_processes { self.sys.refresh_processes(); }
         self.networks.refresh();
         self.disks.refresh();
 
@@ -169,7 +168,7 @@ impl Sampler {
         let mut interfaces: Vec<InterfaceStats> = Vec::new();
         let mut new_per_nic: HashMap<String, NetCounters> = HashMap::new();
         for (name, data) in self.networks.iter() {
-            if !selected(name, &self.include_nics, &self.exclude_nics) {
+            if !self.collect_interfaces || !selected(name, &self.include_nics, &self.exclude_nics) {
                 continue;
             }
             let cur = NetCounters {
@@ -231,7 +230,7 @@ impl Sampler {
             .map(|m| (m.total_bytes, m.used_bytes))
             .unwrap_or((0, 0));
 
-        let (tcp_conns, udp_conns) = connections::count_connections();
+        let (tcp_conns, udp_conns) = if self.collect_processes { connections::count_connections() } else { (None, None) };
 
         // ==== Uptime ====
         // 运行时间 / Uptime
@@ -262,7 +261,7 @@ impl Sampler {
             process_count: (process_count > 0).then_some(process_count),
             message: String::new(),
             interfaces,
-            mounts,
+            mounts: if self.collect_mounts { mounts } else { Vec::new() },
             gpus: None,
             sensors: None,
             containers: None,
@@ -279,6 +278,43 @@ fn selected(name: &str, include: &[String], exclude: &[String]) -> bool {
 #[cfg(test)]
 mod filter_tests {
     use super::selected;
+
+    #[test]
+    fn disabled_process_scanning_stays_empty_and_aggregate_stats_survive() {
+        let mut cfg = crate::config::test_config();
+        cfg.collect_interfaces = false;
+        cfg.collect_mounts = false;
+        cfg.collect_processes = false;
+        let mut sampler = super::Sampler::with_config(5, &cfg);
+        assert!(sampler.sys.processes().is_empty());
+        for _ in 0..2 {
+            let snapshot = sampler.capture();
+            assert!(sampler.sys.processes().is_empty());
+            assert!(snapshot.process_count.is_none());
+            assert!(snapshot.tcp_conns.is_none() && snapshot.udp_conns.is_none());
+            assert!(snapshot.interfaces.is_empty() && snapshot.mounts.is_empty());
+            assert!(sampler.last_net_per_nic.is_empty());
+            let (rx, tx) = sampler.networks.iter().fold((0, 0), |(rx, tx), (_, data)| {
+                (rx + data.total_received(), tx + data.total_transmitted())
+            });
+            assert_eq!((snapshot.net_total_down, snapshot.net_total_up), (rx, tx));
+            let disk = sampler
+                .disks
+                .iter()
+                .filter(|d| d.total_space() > 0)
+                .max_by(|a, b| {
+                    let usage = |d: &sysinfo::Disk| {
+                        (d.total_space() - d.available_space()) as f64 / d.total_space() as f64
+                    };
+                    usage(a).total_cmp(&usage(b))
+                });
+            assert_eq!(snapshot.disk_total, disk.map_or(0, |d| d.total_space()));
+            assert_eq!(
+                snapshot.disk_used,
+                disk.map_or(0, |d| d.total_space() - d.available_space())
+            );
+        }
+    }
 
     #[test]
     fn include_and_exclude_filters_scope_metrics() {

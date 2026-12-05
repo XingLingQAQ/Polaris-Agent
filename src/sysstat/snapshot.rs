@@ -153,3 +153,28 @@ impl Default for SysSnapshot {
         }
     }
 }
+
+impl SysSnapshot {
+    pub fn apply_collection_config(&mut self, cfg: &crate::config::Config) {
+        if !cfg.collect_interfaces {
+            self.interfaces.clear();
+        }
+        if !cfg.collect_mounts {
+            self.mounts.clear();
+        }
+        if !cfg.collect_processes {
+            self.process_count = None;
+            self.tcp_conns = None;
+            self.udp_conns = None;
+        }
+        if !cfg.collect_gpus {
+            self.gpus = Some(Vec::new());
+        }
+        if !cfg.collect_sensors {
+            self.sensors = Some(Vec::new());
+        }
+        if !cfg.collect_containers {
+            self.containers = Some(Vec::new());
+        }
+    }
+}

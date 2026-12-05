@@ -12,7 +12,7 @@ use crate::sysstat::{AgentExtras, SysSnapshot};
 pub fn build_basic_report(
     extras: &AgentExtras,
     transport: &str,
-    report_interval_secs: u64,
+    cfg: &crate::config::Config,
 ) -> Result<RpcRequest> {
     let name = hostname();
     let mut capabilities = vec![
@@ -34,27 +34,33 @@ pub fn build_basic_report(
         "probe_websocket",
         "commands",
         "config_v1",
+        "telemetry_config_v1",
     ];
-    if crate::probe_network::supports_icmp() {
+    if cfg.allow_probes && crate::probe_network::supports_icmp() {
         capabilities.push("probe_icmp");
     }
+    capabilities.retain(|name| (cfg.allow_probes || !name.starts_with("probe_")) && (cfg.allow_commands || *name != "commands"));
+    let os: Option<String> = cfg.collect_system_meta.then(os_name);
+    let arch: Option<String> = cfg.collect_system_meta.then(arch_name);
+    let kernel: Option<String> = cfg.collect_system_meta.then(kernel_version);
+    let cpu_model: Option<String> = cfg.collect_system_meta.then(cpu_model);
     let params = json!({
         "name": name,
-        "os": os_name(),
-        "arch": arch_name(),
-        "kernel": kernel_version(),
-        "cpu_model": cpu_model(),
+        "os": os,
+        "arch": arch,
+        "kernel": kernel,
+        "cpu_model": cpu_model,
         "cpu_cores": cpu_cores(),
         "mem_total": mem_total(),
         "version": env!("CARGO_PKG_VERSION"),
         "transport": transport,
-        "report_interval_secs": report_interval_secs,
+        "report_interval_secs": cfg.report_interval_secs,
         "capabilities": capabilities,
-        "publicIp": extras.public_ip,
-        "publicIpv6": extras.public_ipv6,
-        "isp": extras.isp,
-        "region": extras.region,
-        "virtualization": extras.virtualization,
+        "publicIp": if cfg.collect_public_ip { extras.public_ip.as_ref() } else { None },
+        "publicIpv6": if cfg.collect_public_ip { extras.public_ipv6.as_ref() } else { None },
+        "isp": if cfg.collect_public_ip && cfg.collect_geo { extras.isp.as_ref() } else { None },
+        "region": if cfg.collect_public_ip && cfg.collect_geo { extras.region.as_ref() } else { None },
+        "virtualization": if cfg.collect_system_meta { extras.virtualization.as_ref() } else { None },
     });
     Ok(RpcRequest::with_id(1, "basicReport", params))
 }
@@ -109,6 +115,34 @@ pub fn build_report(
         params["containers"] = json!(containers);
     }
     RpcRequest::notification("report", params)
+}
+
+
+pub fn suppress_disabled_report_fields(frame: &mut RpcRequest, cfg: &crate::config::Config) {
+    if frame.method != "report" {
+        return;
+    }
+    for (enabled, field) in [
+        (cfg.collect_interfaces, "interfaces"),
+        (cfg.collect_mounts, "mounts"),
+        (cfg.collect_processes, "process"),
+    ] {
+        if !enabled {
+            frame.params[field] = serde_json::Value::Null;
+        }
+    }
+    if !cfg.collect_processes {
+        frame.params["connections"] = json!({"tcp": null, "udp": null});
+    }
+    for (enabled, field) in [
+        (cfg.collect_gpus, "gpus"),
+        (cfg.collect_sensors, "sensors"),
+        (cfg.collect_containers, "containers"),
+    ] {
+        if !enabled {
+            frame.params[field] = json!([]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +247,7 @@ fn kernel_version() -> String {
 
 fn cpu_model() -> String {
     let mut sys = sysinfo::System::new();
-    sys.refresh_cpu();
+    sys.refresh_cpu_usage();
     sys.cpus()
         .first()
         .map(|c| c.brand().trim().to_string())
@@ -223,7 +257,7 @@ fn cpu_model() -> String {
 
 fn cpu_cores() -> u64 {
     let mut sys = sysinfo::System::new();
-    sys.refresh_cpu();
+    sys.refresh_cpu_usage();
     sys.cpus().len() as u64
 }
 
@@ -238,8 +272,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collection_and_security_switches_control_basic_report_independently() {
+        let extras = AgentExtras {
+            public_ip: Some("8.8.8.8".into()),
+            public_ipv6: Some("2001:4860:4860::8888".into()),
+            isp: Some("fixture".into()),
+            region: Some("US".into()),
+            virtualization: Some("kvm".into()),
+        };
+        for allow_probes in [false, true] {
+            for allow_commands in [false, true] {
+                let mut cfg = crate::config::test_config();
+                cfg.allow_probes = allow_probes;
+                cfg.allow_commands = allow_commands;
+                cfg.collect_system_meta = false;
+                cfg.collect_public_ip = false;
+                let report = build_basic_report(&extras, "ws", &cfg).unwrap();
+                for field in [
+                    "os",
+                    "arch",
+                    "kernel",
+                    "cpu_model",
+                    "virtualization",
+                    "publicIp",
+                    "publicIpv6",
+                    "isp",
+                    "region",
+                ] {
+                    assert_eq!(
+                        report.params.get(field),
+                        Some(&serde_json::Value::Null),
+                        "{field}"
+                    );
+                }
+                let names = report.params["capabilities"].as_array().unwrap();
+                assert!(names.contains(&json!("telemetry_config_v1")));
+                assert!(names.contains(&json!("config_v1")));
+                assert_eq!(names.contains(&json!("commands")), allow_commands);
+                assert_eq!(
+                    names
+                        .iter()
+                        .any(|name| name.as_str().unwrap().starts_with("probe_")),
+                    allow_probes
+                );
+                cfg.collect_public_ip = true;
+                cfg.collect_geo = false;
+                let report = build_basic_report(&extras, "http", &cfg).unwrap();
+                assert_eq!(report.params["publicIp"], "8.8.8.8");
+                assert_eq!(report.params["publicIpv6"], "2001:4860:4860::8888");
+                assert!(report.params["isp"].is_null() && report.params["region"].is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn optional_reports_clear_details_and_keep_aggregate_metrics() {
+        let mut cfg = crate::config::test_config();
+        cfg.collect_interfaces = false;
+        cfg.collect_mounts = false;
+        cfg.collect_processes = false;
+        cfg.collect_gpus = false;
+        cfg.collect_sensors = false;
+        cfg.collect_containers = false;
+        let mut snapshot = SysSnapshot {
+            disk_total: 1000,
+            disk_used: 200,
+            net_up_bps: 10,
+            net_down_bps: 20,
+            process_count: Some(10),
+            tcp_conns: Some(5),
+            udp_conns: Some(2),
+            interfaces: vec![crate::sysstat::InterfaceStats {
+                name: "private".into(),
+                up_rate: 10,
+                down_rate: 20,
+                total_up_bytes: 100,
+                total_down_bytes: 200,
+            }],
+            mounts: vec![crate::sysstat::MountStats {
+                name: "/private".into(),
+                total_bytes: 1000,
+                used_bytes: 200,
+                free_bytes: 800,
+                used_percent: 20.0,
+            }],
+            ..Default::default()
+        };
+        let mut queued = build_report(&snapshot, 123, &[]);
+        snapshot.apply_collection_config(&cfg);
+        let report = build_report(&snapshot, 123, &[]);
+        suppress_disabled_report_fields(&mut queued, &cfg);
+        assert_eq!(queued.params, report.params);
+        for field in ["interfaces", "mounts", "process"] {
+            assert_eq!(report.params.get(field), Some(&serde_json::Value::Null));
+        }
+        assert_eq!(report.params["connections"], json!({"tcp":null,"udp":null}));
+        for field in ["gpus", "sensors", "containers"] {
+            assert_eq!(report.params[field], json!([]));
+        }
+        assert_eq!(report.params["disk"], json!({"total":1000,"used":200}));
+        assert_eq!(report.params["network"]["up"], 10);
+        assert_eq!(report.params["network"]["down"], 20);
+    }
+
+    #[test]
     fn capabilities_cover_every_implemented_probe_once() {
-        let report = build_basic_report(&AgentExtras::default(), "websocket", 60).unwrap();
+        let report = build_basic_report(&AgentExtras::default(), "websocket", &crate::config::test_config()).unwrap();
         let value = serde_json::to_value(report).unwrap();
         let capabilities = value["params"]["capabilities"].as_array().unwrap();
         let names: std::collections::BTreeSet<_> =

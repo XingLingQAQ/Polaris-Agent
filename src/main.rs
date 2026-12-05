@@ -212,11 +212,11 @@ async fn run_agent(mut cfg: Config) -> anyhow::Result<()> {
     // re-hit the resolvers every few seconds.
     // 公网 IP、ISP、地区及虚拟化信息只采集一次；网络失败有意静默处理，发送 null 仍可正常上报。
     // 重连时不重新采集，避免网络反复中断时每隔几秒查询解析服务。
-    let extras = sysstat::extras::collect().await;
+    let extras = sysstat::extras::collect(&cfg).await;
     info!(
         public_ip = ?extras.public_ip,
         region = ?extras.region,
-        virtualization = %extras.virtualization,
+        virtualization = ?extras.virtualization,
         "extras collected"
     );
 
@@ -240,6 +240,7 @@ struct SamplingState {
     samples: tokio::sync::mpsc::Receiver<(sysstat::SysSnapshot, i64)>,
     sampler_task: AbortOnDrop,
     hardware: sysstat::hardware::HardwareTelemetry,
+    hardware_settings: (bool, bool, bool),
 }
 
 fn start_sampler(mut sampler: sysstat::Sampler, interval_secs: u64, hardware: sysstat::hardware::HardwareReader) -> (tokio::sync::mpsc::Receiver<(sysstat::SysSnapshot, i64)>, AbortOnDrop) {
@@ -272,15 +273,25 @@ impl SamplingState {
         let mut sampler = sysstat::Sampler::with_config(cfg.sample_interval_secs, cfg);
         let mut aggregator = sysstat::MinuteAggregator::default();
         let mut finalized = VecDeque::new();
-        let latest = record_aggregate(sampler.capture(), observed_at(), &mut aggregator, &mut finalized);
+        let mut snapshot = sampler.capture();
+        hardware.reader().apply(&mut snapshot);
+        let latest = record_aggregate(snapshot, observed_at(), &mut aggregator, &mut finalized);
         let (samples, sampler_task) = start_sampler(sampler, cfg.sample_interval_secs, hardware.reader());
-        Self { aggregator, finalized, latest, samples, sampler_task, hardware }
+        Self { aggregator, finalized, latest, samples, sampler_task, hardware, hardware_settings: (cfg.collect_gpus, cfg.collect_sensors, cfg.collect_containers) }
     }
 
     async fn reconfigure(&mut self, cfg: &Config) {
         self.sampler_task.0.abort();
         let _ = (&mut self.sampler_task.0).await;
         drain_samples(&mut self.samples, &mut self.aggregator, &mut self.finalized, &mut self.latest);
+        let settings = (cfg.collect_gpus, cfg.collect_sensors, cfg.collect_containers);
+        if settings != self.hardware_settings {
+            self.hardware = sysstat::hardware::HardwareTelemetry::start(cfg.collect_gpus, cfg.collect_sensors)
+                .with_containers(cfg.collect_containers, cfg.container_socket.as_deref());
+            self.hardware_settings = settings;
+        }
+        self.hardware.reader().apply(&mut self.latest.0);
+        self.latest.0.apply_collection_config(cfg);
         let sampler = sysstat::Sampler::with_config(cfg.sample_interval_secs, cfg);
         (self.samples, self.sampler_task) = start_sampler(sampler, cfg.sample_interval_secs, self.hardware.reader());
     }
@@ -298,7 +309,29 @@ async fn stop_and_drain(sampler_task: &mut AbortOnDrop, samples: &mut tokio::syn
     drain_samples(samples, aggregator, finalized, latest);
 }
 
-async fn run_forever(mut cfg: Config, extras: sysstat::AgentExtras) -> anyhow::Result<()> {
+async fn apply_reconfiguration(
+    cfg: &mut Config,
+    next: Config,
+    extras: &mut sysstat::AgentExtras,
+    sampling: &mut SamplingState,
+    pending: &mut FrameQueue,
+) {
+    let refresh_extras = cfg.collect_public_ip != next.collect_public_ip
+        || cfg.collect_geo != next.collect_geo
+        || cfg.collect_system_meta != next.collect_system_meta;
+    *cfg = next;
+    sampling.reconfigure(cfg).await;
+    let mut frames = pending.take();
+    for frame in &mut frames {
+        rpc::protocol::suppress_disabled_report_fields(frame, cfg);
+    }
+    pending.restore_front(frames);
+    if refresh_extras {
+        *extras = sysstat::extras::collect(cfg).await;
+    }
+}
+
+async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyhow::Result<()> {
     // The probes task cannot send a report or end the process itself: the
     // transports live here, and so does the loop that decides when to leave.
     // 探针任务不能自行上报或退出；传输和退出决策由此循环负责。
@@ -376,8 +409,7 @@ async fn run_forever(mut cfg: Config, extras: sysstat::AgentExtras) -> anyhow::R
                 let Some((next, applied)) = request.claim_and_commit() else {
                     continue;
                 };
-                cfg = *next;
-                sampling.reconfigure(&cfg).await;
+                apply_reconfiguration(&mut cfg, *next, &mut extras, &mut sampling, &mut pending).await;
                 update_schedule.enabled =
                     cfg.auto_update && polaris_agent::runtime_config::auto_update_supported(&cfg);
                 recovered_ws = None;
@@ -432,8 +464,7 @@ async fn run_forever(mut cfg: Config, extras: sysstat::AgentExtras) -> anyhow::R
                 signal = next_signal(&mut signal_rx) => match signal {
                     Signal::Reconfigure(request) => {
                         if let Some((next, applied)) = request.claim_and_commit() {
-                            cfg = *next;
-                            sampling.reconfigure(&cfg).await;
+                            apply_reconfiguration(&mut cfg, *next, &mut extras, &mut sampling, &mut pending).await;
                             update_schedule.enabled = cfg.auto_update && polaris_agent::runtime_config::auto_update_supported(&cfg);
                             let _ = applied.send(Ok(()));
                         }
@@ -468,7 +499,7 @@ async fn session_ws(
         None => AgentClient::connect(cfg).await?,
     };
 
-    let basic = rpc::protocol::build_basic_report(extras, "ws", cfg.report_interval_secs)?;
+    let basic = rpc::protocol::build_basic_report(extras, "ws", cfg)?;
     client.send(basic).await?;
     info!("basicReport sent, agent registered");
 
@@ -545,7 +576,7 @@ async fn session_ws(
                     return Ok(SessionEnd::Reconfigured(request));
                 }
                 Signal::ReReport => {
-                    let basic = rpc::protocol::build_basic_report(extras, "ws", cfg.report_interval_secs)?;
+                    let basic = rpc::protocol::build_basic_report(extras, "ws", cfg)?;
                     client.send(basic).await?;
                     info!("re_report command: sent a fresh basicReport");
                     continue;
@@ -710,7 +741,7 @@ async fn session_http(
             let extras = retry_extras.clone();
             async move {
                 let mut client = AgentClient::connect(&cfg).await?;
-                client.send(rpc::protocol::build_basic_report(&extras, "ws", cfg.report_interval_secs)?).await?;
+                client.send(rpc::protocol::build_basic_report(&extras, "ws", &cfg)?).await?;
                 Ok(client)
             }
         },
@@ -758,7 +789,7 @@ async fn session_http(
         }
 
         if last_basic_report.is_none_or(|at: tokio::time::Instant| at.elapsed() >= Duration::from_secs(86_400)) {
-            let basic = rpc::protocol::build_basic_report(extras, "http", cfg.report_interval_secs)?;
+            let basic = rpc::protocol::build_basic_report(extras, "http", cfg)?;
             match http.send(&basic).await {
                 Ok(()) => {
                     last_basic_report = Some(tokio::time::Instant::now());
@@ -808,6 +839,124 @@ async fn session_http(
 mod tests {
     use super::*;
 
+    fn telemetry_config() -> Config {
+        Config {
+            endpoint: "https://example.test".into(),
+            token: "fixture".into(),
+            sample_interval_secs: 5,
+            report_interval_secs: 60,
+            report_interval_explicit: false,
+            insecure: false,
+            include_nics: vec![],
+            exclude_nics: vec![],
+            include_mounts: vec![],
+            exclude_mounts: vec![],
+            auto_update: false,
+            log_file: None,
+            service_tier: None,
+            config_path: "unused".into(),
+            runtime_overrides: Default::default(),
+            collect_public_ip: false,
+            collect_geo: false,
+            collect_system_meta: false,
+            collect_interfaces: false,
+            collect_mounts: false,
+            collect_processes: false,
+            collect_gpus: false,
+            collect_sensors: false,
+            collect_containers: false,
+            container_socket: None,
+            allow_probes: true,
+            allow_commands: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_reconfiguration_clears_latest_buffered_and_static_telemetry() {
+        let mut cfg = telemetry_config();
+        cfg.collect_geo = true;
+        cfg.collect_interfaces = true;
+        cfg.collect_mounts = true;
+        cfg.collect_processes = true;
+        let mut sampling = SamplingState::new(&cfg);
+        sampling.latest.0.process_count = Some(123);
+        sampling.latest.0.tcp_conns = Some(456);
+        let network = sampling.latest.0.net_total_up;
+        let disk = sampling.latest.0.disk_total;
+        let mut pending = FrameQueue::default();
+        pending.push(rpc::protocol::build_report(
+            &sampling.latest.0,
+            sampling.latest.1,
+            &[],
+        ));
+        let mut extras = sysstat::AgentExtras {
+            public_ip: Some("8.8.8.8".into()),
+            public_ipv6: Some("2001:4860:4860::8888".into()),
+            isp: Some("fixture".into()),
+            region: Some("US".into()),
+            virtualization: Some("kvm".into()),
+        };
+        let next = telemetry_config();
+        apply_reconfiguration(&mut cfg, next, &mut extras, &mut sampling, &mut pending).await;
+        assert!(
+            extras.public_ip.is_none()
+                && extras.public_ipv6.is_none()
+                && extras.isp.is_none()
+                && extras.region.is_none()
+                && extras.virtualization.is_none()
+        );
+        assert_eq!(sampling.latest.0.net_total_up, network);
+        assert_eq!(sampling.latest.0.disk_total, disk);
+        let mut frames = pending.take();
+        frames.push(rpc::protocol::build_report(
+            &sampling.latest.0,
+            sampling.latest.1,
+            &[],
+        ));
+        for frame in frames {
+            for field in ["interfaces", "mounts", "process"] {
+                assert!(frame.params[field].is_null());
+            }
+            assert_eq!(
+                frame.params["connections"],
+                serde_json::json!({"tcp":null,"udp":null})
+            );
+            for field in ["gpus", "sensors", "containers"] {
+                assert_eq!(frame.params[field], serde_json::json!([]));
+            }
+        }
+        for transport in ["ws", "http"] {
+            let basic = rpc::protocol::build_basic_report(&extras, transport, &cfg).unwrap();
+            for field in [
+                "publicIp",
+                "publicIpv6",
+                "isp",
+                "region",
+                "os",
+                "arch",
+                "kernel",
+                "cpu_model",
+                "virtualization",
+            ] {
+                assert!(basic.params[field].is_null());
+            }
+        }
+        cfg.collect_gpus = true;
+        cfg.collect_sensors = true;
+        cfg.collect_containers = true;
+        cfg.container_socket = Some("http://127.0.0.1:1".into());
+        sampling.reconfigure(&cfg).await;
+        assert_eq!(sampling.hardware_settings, (true, true, true));
+        cfg.collect_gpus = false;
+        cfg.collect_sensors = false;
+        cfg.collect_containers = false;
+        sampling.reconfigure(&cfg).await;
+        assert_eq!(sampling.hardware_settings, (false, false, false));
+        assert_eq!(sampling.latest.0.gpus.as_deref(), Some([].as_slice()));
+        assert!(sampling.latest.0.sensors.as_ref().unwrap().is_empty());
+        assert!(sampling.latest.0.containers.as_ref().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn http_session_keeps_pending_frames_until_recovery() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -817,6 +966,7 @@ mod tests {
             sample_interval_secs: 1, report_interval_secs: 1, report_interval_explicit: true,
             insecure: false, include_nics: vec![], exclude_nics: vec![], include_mounts: vec![], exclude_mounts: vec![],
             auto_update: false, log_file: None, service_tier: None, config_path: "unused".into(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             runtime_overrides: Default::default(), collect_gpus: false, collect_sensors: false,
             collect_containers: false, container_socket: None,
         };
@@ -1054,6 +1204,7 @@ mod tests {
             include_mounts: vec![], exclude_mounts: vec![], auto_update: false,
             log_file: None, service_tier: None, config_path: std::path::PathBuf::from("unused"),
             runtime_overrides: Default::default(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             collect_gpus: false, collect_sensors: false, collect_containers: false, container_socket: None,
         };
         let mut pending = FrameQueue::default();
@@ -1115,6 +1266,7 @@ mod tests {
 
             config_path: std::path::PathBuf::from("unused"),
             runtime_overrides: Default::default(),
+            collect_public_ip: true, collect_geo: true, collect_system_meta: true, collect_interfaces: true, collect_mounts: true, collect_processes: true, allow_probes: true, allow_commands: true,
             collect_gpus: false, collect_sensors: false, collect_containers: false, container_socket: None,
         };
         let frames: Vec<_> = (1..=3)
