@@ -111,7 +111,9 @@ fn basic_report_carries_the_transport() {
                 "commands",
                 "config_v1",
                 "telemetry_config_v1",
-                "probe_icmp"
+                "probe_icmp",
+                "direct_latency_v1",
+                "direct_monitor_probe_v1"
             ])
         } else {
             json!([
@@ -133,7 +135,9 @@ fn basic_report_carries_the_transport() {
                 "probe_websocket",
                 "commands",
                 "config_v1",
-                "telemetry_config_v1"
+                "telemetry_config_v1",
+                "direct_latency_v1",
+                "direct_monitor_probe_v1"
             ])
         }
     );

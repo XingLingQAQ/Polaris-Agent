@@ -1,4 +1,6 @@
 mod dns;
+mod direct;
+pub(crate) use direct::{execute_latency, execute_monitor};
 mod http_chain;
 #[cfg(test)]
 mod integration_tests;
@@ -98,6 +100,23 @@ struct Job {
     addons: AddonRequest,
     run_id: String,
     monitor_id: String,
+    #[serde(flatten)]
+    probe: Probe,
+    lease_expires_at: u64,
+    lease_token: String,
+}
+
+impl std::ops::Deref for Job {
+    type Target = Probe;
+    fn deref(&self) -> &Probe { &self.probe }
+}
+
+impl std::ops::DerefMut for Job {
+    fn deref_mut(&mut self) -> &mut Probe { &mut self.probe }
+}
+
+#[derive(Clone, Deserialize)]
+struct Probe {
     target: String,
     #[serde(rename = "type")]
     kind: String,
@@ -108,8 +127,6 @@ struct Job {
     timeout_ms: u64,
     #[serde(default)]
     warn_days: u32,
-    lease_expires_at: u64,
-    lease_token: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -195,77 +212,99 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
     let now = TokioInstant::now();
     let mut next_poll = now;
     let mut config_schedule = ConfigSyncSchedule::new(now);
-    loop {
-        let next_poll_wake = next_poll.max(polling.deadline());
-        let next_config_wake = config_schedule.next_config_sync.max(config_retry.deadline());
-        let wake = if cfg.allow_probes { next_poll_wake.min(next_config_wake) } else { next_config_wake };
-        tokio::time::sleep_until(wake).await;
-        let mut config_changed = false;
-        if TokioInstant::now() >= config_schedule.next_config_sync && config_retry.ready() {
-            match configuration
-                .synchronize(&control_client, &mut cfg, &signals)
-                .await
-            {
-                Ok(changed) => {
-                    config_changed = changed;
-                    config_retry.success("configuration exchange");
-                    let now = TokioInstant::now();
-                    config_schedule.success(now, changed);
-                    if changed {
-                        next_poll = next_poll.min(now + idle_backoff.next_interval(true));
+    let direct_cfg = cfg.clone();
+    let shared = configuration.direct.clone();
+    let direct_run = crate::direct::run(&direct_cfg, target_client.clone(), shared.clone(), signals.clone());
+    let control = async {
+        loop {
+            let next_poll_wake = next_poll.max(polling.deadline());
+            let next_config_wake = config_schedule.next_config_sync.max(config_retry.deadline());
+            let wake = if shared.snapshot().poll_jobs(&cfg) { next_poll_wake.min(next_config_wake) } else { next_config_wake };
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake) => {},
+                _ = shared.resync.notified() => {
+                    config_schedule.next_config_sync = TokioInstant::now();
+                    config_retry.success("stale monitor configuration");
+                }
+            }
+            let mut config_changed = false;
+            if TokioInstant::now() >= config_schedule.next_config_sync && config_retry.ready() {
+                match configuration
+                    .synchronize(&control_client, &mut cfg, &signals)
+                    .await
+                {
+                    Ok(changed) => {
+                        config_changed = changed;
+                        config_retry.success("configuration exchange");
+                        let now = TokioInstant::now();
+                        config_schedule.success(now, changed);
+                        if changed {
+                            next_poll = next_poll.min(now + idle_backoff.next_interval(true));
+                        }
+                    }
+                    Err(error) => {
+                        config_retry.fail(&error, "configuration exchange");
+                        config_schedule.fail(config_retry.deadline());
                     }
                 }
-                Err(error) => {
-                    config_retry.fail(&error, "configuration exchange");
-                    config_schedule.fail(config_retry.deadline());
-                }
             }
-        }
-        if !cfg.allow_probes || TokioInstant::now() < next_poll || !polling.ready() {
-            continue;
-        }
-        let fetched = async {
-            let response = control_client
-                .get(jobs_url.clone())
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?;
-            if !response.status().is_success() {
-                return Err(Rejection::from_response(&response).into());
-            }
-            let bytes = read_limited(response, MAX_BODY).await?;
-            let valid = decode_jobs(&bytes)?;
-            Ok::<_, anyhow::Error>((bytes, valid))
-        }
-        .await;
-        let (bytes, valid) = match fetched {
-            Ok(result) => {
-                polling.success("job polling");
-                result
-            }
-            Err(error) => {
-                polling.fail(&error, "job polling");
+            if !shared.snapshot().poll_jobs(&cfg) || TokioInstant::now() < next_poll || !polling.ready() {
                 continue;
             }
-        };
-        // Worth stopping the jobs for: the batch belongs to the machine this
-        // command is about to restart or replace.
-        // 命令即将重启或替换本机，停止同批探测任务。
-        let (command_count, superseded) = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
-        let active = !valid.is_empty() || command_count > 0 || config_changed;
-        next_poll = TokioInstant::now() + idle_backoff.next_interval(active);
-        if superseded {
-            continue;
+            let fetched = async {
+                let response = control_client
+                    .get(jobs_url.clone())
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
+                if !response.status().is_success() {
+                    return Err(Rejection::from_response(&response).into());
+                }
+                let bytes = read_limited(response, MAX_BODY).await?;
+                let mut valid = decode_jobs(&bytes)?;
+                if shared.snapshot().direct_supported() { valid.clear(); }
+                Ok::<_, anyhow::Error>((bytes, valid))
+            };
+            let fetched = tokio::select! {
+                fetched = fetched => fetched,
+                _ = shared.resync.notified() => {
+                    config_schedule.next_config_sync = TokioInstant::now();
+                    config_retry.success("stale monitor configuration");
+                    continue;
+                }
+            };
+            let (bytes, valid) = match fetched {
+                Ok(result) => {
+                    polling.success("job polling");
+                    result
+                }
+                Err(error) => {
+                    polling.fail(&error, "job polling");
+                    continue;
+                }
+            };
+            // Worth stopping the jobs for: the batch belongs to the machine this
+            // command is about to restart or replace.
+            // 命令即将重启或替换本机，停止同批探测任务。
+            let (command_count, superseded) = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
+            let active = !valid.is_empty() || command_count > 0 || config_changed;
+            next_poll = TokioInstant::now() + if shared.snapshot().direct_supported() && command_count == 0 {
+                MAX_IDLE_POLL_INTERVAL
+            } else { idle_backoff.next_interval(active) };
+            if superseded {
+                continue;
+            }
+            let mut completed = stream::iter(valid)
+                .map(|job| {
+                    let client = target_client.clone();
+                    async move { execute(&client, job).await }
+                })
+                .buffer_unordered(MAX_JOBS);
+            let _ = forward_completed(&mut completed, &result_tx).await;
         }
-        let mut completed = stream::iter(valid)
-            .map(|job| {
-                let client = target_client.clone();
-                async move { execute(&client, job).await }
-            })
-            .buffer_unordered(MAX_JOBS);
-        let _ = forward_completed(&mut completed, &result_tx).await;
-    }
+    };
+    tokio::join!(control, direct_run);
 }
 
 /// Decoded command count and whether a command supersedes this batch's jobs.
@@ -578,7 +617,6 @@ fn invalidated_lease(status: u16, body: &[u8]) -> bool {
 }
 
 async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
-    let start = Instant::now();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
@@ -594,6 +632,30 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
         return None;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(budget);
+    let (outcome, addons) = tokio::join!(
+        execute_primary(client, &job, deadline),
+        crate::probe_addons::run(client, &job.addons, deadline)
+    );
+    Some(ResultBody {
+        steps: outcome.steps,
+        days_left: outcome.days_left,
+        records: outcome.records,
+        addons,
+        run_id: job.run_id,
+        lease_token: job.lease_token,
+        observed_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        status: outcome.status,
+        status_code: outcome.status_code,
+        latency_ms: outcome.latency_ms.unwrap(),
+        message: crate::util::bounded_text(&outcome.message, 512),
+    })
+}
+
+async fn execute_primary(client: &reqwest::Client, job: &Probe, deadline: TokioInstant) -> Outcome {
+    let start = Instant::now();
     let primary = async {
         if job.kind == "http_chain" {
             return (
@@ -601,7 +663,7 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
                 start.elapsed(),
             );
         }
-        let outcome = tokio::time::timeout_at(deadline, run_target(client, &job))
+        let outcome = tokio::time::timeout_at(deadline, run_target(client, job))
             .await
             .unwrap_or(Outcome {
                 status: 0,
@@ -616,10 +678,7 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
             });
         (outcome, start.elapsed())
     };
-    let ((outcome, primary_elapsed), addons) = tokio::join!(
-        primary,
-        crate::probe_addons::run(client, &job.addons, deadline)
-    );
+    let (outcome, primary_elapsed) = primary.await;
     let mut status = outcome.status;
     let mut message = outcome.message;
     if outcome.status == 1 && job.kind != "http_chain" {
@@ -635,27 +694,10 @@ async fn execute(client: &reqwest::Client, job: Job) -> Option<ResultBody> {
             }
         }
     }
-    Some(ResultBody {
-        steps: outcome.steps,
-        days_left: outcome.days_left,
-        records: outcome.records,
-        addons,
-        run_id: job.run_id,
-        lease_token: job.lease_token,
-        observed_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        status,
-        status_code: outcome.status_code,
-        latency_ms: outcome
-            .latency_ms
-            .unwrap_or(primary_elapsed.as_millis().min(3_600_000) as u64),
-        message: crate::util::bounded_text(&message, 512),
-    })
+    Outcome { status, message, latency_ms: Some(outcome.latency_ms.unwrap_or(primary_elapsed.as_millis().min(3_600_000) as u64)), ..outcome }
 }
 
-async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
+async fn run_target(client: &reqwest::Client, job: &Probe) -> Outcome {
     match job.kind.as_str() {
         "http_chain" => {
             return http_chain::run(
@@ -800,7 +842,7 @@ async fn run_target(client: &reqwest::Client, job: &Job) -> Outcome {
     }
 }
 
-async fn run_tls(job: &Job) -> Outcome {
+async fn run_tls(job: &Probe) -> Outcome {
     let result = async {
         let (host, port) = transport::host_port(&job.target, None)?;
         let name = transport::text(&job.options, "serverName");
@@ -825,7 +867,7 @@ async fn run_tls(job: &Job) -> Outcome {
     }
 }
 
-async fn run_http(client: &reqwest::Client, job: &Job) -> Result<reqwest::Response> {
+async fn run_http(client: &reqwest::Client, job: &Probe) -> Result<reqwest::Response> {
     let mut request = client.request(
         reqwest::Method::from_bytes(job.method.as_bytes())?,
         &job.target,
@@ -864,7 +906,7 @@ async fn run_http(client: &reqwest::Client, job: &Job) -> Result<reqwest::Respon
         .context("HTTP target request failed")
 }
 
-async fn run_tcp(job: &Job) -> Outcome {
+async fn run_tcp(job: &Probe) -> Outcome {
     let target = job.target.strip_prefix("tcp://").unwrap_or(&job.target);
     let parsed = if let Some(v6) = target.strip_prefix('[').and_then(|v| v.split_once("]:")) {
         (v6.0.to_owned(), v6.1.parse::<u16>().ok())
@@ -1151,6 +1193,96 @@ mod tests {
         running.abort();
     }
 
+    #[tokio::test]
+    async fn negotiated_direct_mode_stops_probe_only_jobs_but_keeps_commands() {
+        use crate::direct::tests::{read_request, respond};
+        for (direct, commands) in [(false, false), (true, false), (true, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = crate::config::test_config();
+            cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+            cfg.allow_commands = commands;
+            let (signals, mut rx) = mpsc::channel(4);
+            let running = tokio::spawn(run(cfg, signals));
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (path, _) = read_request(&mut socket).await;
+            assert!(path.starts_with("POST /api/public/agent/config/"));
+            respond(&mut socket,200,if direct {
+                serde_json::json!({"runtime_config":null,"latency_targets_version":"l","latency_targets":[],"monitor_targets_version":"m","monitor_targets":[]})
+            } else {serde_json::json!({"runtime_config":null})}).await;
+            if direct && !commands {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err()
+                );
+            } else {
+                let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (path, _) = read_request(&mut socket).await;
+                assert!(path.starts_with("GET /api/public/agent/jobs/"));
+                respond(&mut socket,200,serde_json::json!({"jobs":[],"commands":if commands {serde_json::json!([{"id":"c","action":"re_report","lease_token":"lease"}])} else {serde_json::json!([])}})).await;
+                if commands {
+                    assert!(matches!(
+                        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                            .await
+                            .unwrap(),
+                        Some(Signal::ReReport)
+                    ));
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (path, body) = read_request(&mut socket).await;
+                    assert!(path.starts_with("POST /api/public/agent/commands/fixture/result"));
+                    assert_eq!(body["id"], "c");
+                    assert_eq!(body["ok"], true);
+                    respond(&mut socket, 200, serde_json::json!({"ok":true})).await;
+                }
+            }
+            running.abort();
+            let _ = running.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_monitor_wakes_configuration_exchange_immediately_without_cached_version() {
+        use crate::direct::tests::{monitor_target, read_request, respond};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::test_config();
+        cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.allow_commands = false;
+        let (signals, mut rx) = mpsc::channel(4);
+        let running = tokio::spawn(run(cfg, signals));
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let mut target = monitor_target();
+        target.kind = "dns".into();
+        target.target = "localhost".into();
+        target.interval_sec = 1;
+        respond(&mut socket,200,serde_json::json!({"runtime_config":null,"monitor_targets_version":"old","monitor_targets":[target]})).await;
+        let Some(Signal::DirectReport(report)) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected monitor report")
+        };
+        assert_eq!(
+            report.batch(true).unwrap().kind,
+            crate::direct::Kind::Monitor
+        );
+        report.complete(Err(crate::direct::MonitorTargetStale.into()));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (path, body) = read_request(&mut socket).await;
+        assert!(path.starts_with("POST /api/public/agent/config/"));
+        assert!(body.get("monitor_targets_version").is_none());
+        respond(&mut socket,200,serde_json::json!({"runtime_config":null,"monitor_targets_version":"new","monitor_targets":[]})).await;
+        running.abort();
+        let _ = running.await;
+    }
+
     #[test]
     fn active_polls_keep_the_base_interval() {
         let mut backoff = IdleBackoff::default();
@@ -1326,14 +1458,16 @@ mod tests {
             addons: AddonRequest::default(),
             run_id: "run".into(),
             monitor_id: "monitor".into(),
-            target,
-            kind: "http".into(),
-            method: "GET".into(),
-            options: Value::Null,
-            expected_status: "200-299".into(),
-            keyword: None,
-            timeout_ms: 500,
-            warn_days: 0,
+            probe: Probe {
+                target,
+                kind: "http".into(),
+                method: "GET".into(),
+                options: Value::Null,
+                expected_status: "200-299".into(),
+                keyword: None,
+                timeout_ms: 500,
+                warn_days: 0,
+            },
             lease_expires_at: u64::MAX,
             lease_token: "lease".into(),
         }

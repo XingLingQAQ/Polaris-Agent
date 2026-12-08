@@ -78,6 +78,12 @@ impl AgentClient {
                     {
                         continue;
                     }
+                    if let Some(error) = response.get("error") {
+                        if req.method == "probe_results" && error["code"].as_i64() == Some(-32009) {
+                            return Err(crate::direct::MonitorTargetStale.into());
+                        }
+                        anyhow::bail!("websocket RPC error {}", error["code"]);
+                    }
                     if response
                         .get("result")
                         .and_then(|v| v.get("ack"))
@@ -90,6 +96,10 @@ impl AgentClient {
                             .is_some()
                     {
                         let result = &response["result"];
+                        if matches!(req.method.as_str(), "latency_results" | "probe_results") {
+                            crate::direct::validate_ack(result, req.params["samples"].as_array().context("direct samples missing")?.len())?;
+                            anyhow::ensure!(result["ignored"] == false && result.get("deferred").is_none_or(|v| v == false), "direct samples were not persisted");
+                        }
                         let deferred = match result.get("deferred") {
                             None => false,
                             Some(value) => value.as_bool().context("invalid deferred acknowledgement")?,

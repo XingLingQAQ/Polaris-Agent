@@ -17,6 +17,7 @@ pub enum Signal {
     /// 立即发送新的 `basicReport`，不等待下次重连。
     ReReport,
     Reconfigure(crate::runtime_config::Reconfiguration),
+    DirectReport(crate::direct::Report),
     /// Leave the supervisor loop. Fires once the command result was accepted.
     /// 命令结果被接受后退出主管理循环。
     Exit(oneshot::Receiver<()>),

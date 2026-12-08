@@ -1,4 +1,4 @@
-use super::{transport::text, Job};
+use super::{transport::text, Probe};
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{
@@ -6,7 +6,7 @@ use tokio_tungstenite::{
     Connector,
 };
 
-pub(super) async fn check(job: &Job) -> Result<()> {
+pub(super) async fn check(job: &Probe) -> Result<()> {
     check_with_config(
         job,
         super::transport::tls_config(super::transport::roots(), false),
@@ -15,7 +15,7 @@ pub(super) async fn check(job: &Job) -> Result<()> {
 }
 
 pub(super) async fn check_with_config(
-    job: &Job,
+    job: &Probe,
     tls: std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<()> {
     let mut request = job.target.as_str().into_client_request()?;

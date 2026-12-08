@@ -39,6 +39,9 @@ pub fn build_basic_report(
     if cfg.allow_probes && crate::probe_network::supports_icmp() {
         capabilities.push("probe_icmp");
     }
+    if cfg.allow_probes {
+        capabilities.extend(["direct_latency_v1", "direct_monitor_probe_v1"]);
+    }
     capabilities.retain(|name| (cfg.allow_probes || !name.starts_with("probe_")) && (cfg.allow_commands || *name != "commands"));
     let os: Option<String> = cfg.collect_system_meta.then(os_name);
     let arch: Option<String> = cfg.collect_system_meta.then(arch_name);
@@ -308,6 +311,8 @@ mod tests {
                 let names = report.params["capabilities"].as_array().unwrap();
                 assert!(names.contains(&json!("telemetry_config_v1")));
                 assert!(names.contains(&json!("config_v1")));
+                assert_eq!(names.contains(&json!("direct_latency_v1")), allow_probes);
+                assert_eq!(names.contains(&json!("direct_monitor_probe_v1")), allow_probes);
                 assert_eq!(names.contains(&json!("commands")), allow_commands);
                 assert_eq!(
                     names

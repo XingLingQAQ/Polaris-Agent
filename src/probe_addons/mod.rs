@@ -49,7 +49,7 @@ pub struct AddonResult {
 }
 
 impl AddonResult {
-    fn failed(kind: &str, error: impl std::fmt::Display) -> Self {
+    pub(crate) fn failed(kind: &str, error: impl std::fmt::Display) -> Self {
         Self {
             status: 2,
             days_left: None,

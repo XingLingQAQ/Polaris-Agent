@@ -241,6 +241,7 @@ impl Reconfiguration {
 pub struct SyncState {
     revision: Option<String>,
     error: Option<String>,
+    pub(crate) direct: crate::direct::Shared,
 }
 
 impl SyncState {
@@ -258,30 +259,45 @@ impl SyncState {
         Self {
             revision,
             error: None,
+            direct: crate::direct::Shared::default(),
         }
     }
 
-    async fn exchange(&self, client: &reqwest::Client, cfg: &Config) -> Result<Option<Desired>> {
+    async fn exchange(&self, client: &reqwest::Client, cfg: &Config) -> Result<Reply> {
         let mut url = endpoint::derive(cfg)?.http_push;
         let path = url.path().replacen("/push/", "/config/", 1);
         url.set_path(&path);
-        let response = client.post(url).timeout(std::time::Duration::from_secs(15)).json(&json!({
-            "revision": self.revision,
-            "config": RuntimeConfig::current(cfg),
-            "installation": {
-                "service_tier": cfg.service_tier,
-                "config_path": cfg.config_path.to_string_lossy(),
-                "executable_path": std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-                "auto_update_supported": auto_update_supported(cfg),
-            },
-            "error": self.error,
-        })).send().await.map_err(reqwest::Error::without_url)?;
+        let targets = self.direct.snapshot();
+        let monitor_epoch = targets.epoch(crate::direct::Kind::Monitor);
+        let request = ConfigReport {
+            latency_targets_version: targets.latency_targets_version,
+            monitor_targets_version: targets.monitor_targets_version,
+            report: json!({
+                "revision": self.revision,
+                "config": RuntimeConfig::current(cfg),
+                "installation": {
+                    "service_tier": cfg.service_tier,
+                    "config_path": cfg.config_path.to_string_lossy(),
+                    "executable_path": std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+                    "auto_update_supported": auto_update_supported(cfg),
+                },
+                "error": self.error,
+            }),
+        };
+        let response = client.post(url).timeout(std::time::Duration::from_secs(15)).json(&request).send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(crate::retry::Rejection::from_response(&response).into());
         }
-        let bytes = crate::probes::read_limited(response, 64 * 1024).await?;
-        let reply: Reply = serde_json::from_slice(&bytes)?;
-        Ok(reply.runtime_config)
+        let bytes = crate::probes::read_limited(response, 8 * 1024 * 1024).await?;
+        let mut reply: Reply = serde_json::from_slice(&bytes)?;
+        reply.monitor_epoch = monitor_epoch;
+        Ok(reply)
+    }
+
+    fn apply_targets(&self, reply: &mut Reply) -> Result<bool> {
+        let mut targets = self.direct.targets.lock().unwrap();
+        anyhow::ensure!(reply.monitor_epoch == targets.epoch(crate::direct::Kind::Monitor), "monitor configuration invalidated during exchange");
+        targets.apply(std::mem::take(&mut reply.targets))
     }
 
     pub async fn synchronize(
@@ -290,8 +306,10 @@ impl SyncState {
         cfg: &mut Config,
         signals: &mpsc::Sender<Signal>,
     ) -> Result<bool> {
-        let Some(desired) = self.exchange(client, cfg).await? else {
-            return Ok(false);
+        let mut reply = self.exchange(client, cfg).await?;
+        let targets_changed = self.apply_targets(&mut reply)?;
+        let Some(desired) = reply.runtime_config else {
+            return Ok(targets_changed);
         };
         let outcome = async {
             let (next, document) = desired.config.prepare(cfg, &desired.revision)?;
@@ -314,7 +332,10 @@ impl SyncState {
             .as_ref()
             .err()
             .map(|error| format!("{error:#}").chars().take(256).collect());
-        let _ = self.exchange(client, cfg).await;
+        match self.exchange(client, cfg).await {
+            Ok(mut reply) => { self.apply_targets(&mut reply)?; }
+            Err(error) => tracing::warn!(error = %crate::retry::describe(&error), "configuration acknowledgement failed"),
+        }
         outcome.map(|()| true)
     }
 }
@@ -327,11 +348,77 @@ struct Desired {
 #[derive(Deserialize)]
 struct Reply {
     runtime_config: Option<Desired>,
+    #[serde(flatten)]
+    targets: crate::direct::TargetUpdate,
+    #[serde(skip)]
+    monitor_epoch: u64,
+}
+
+#[derive(Serialize)]
+struct ConfigReport {
+    #[serde(flatten)]
+    report: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_targets_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monitor_targets_version: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configuration_exchange_omits_missing_versions_and_applies_incremental_targets() {
+        use crate::direct::tests::{latency_target, monitor_target, read_request, respond};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::test_config();
+        cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for turn in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (path, body) = read_request(&mut socket).await;
+                assert_eq!(path, "POST /api/public/agent/config/fixture HTTP/1.1");
+                if turn == 0 {
+                    assert!(body.get("latency_targets_version").is_none());
+                    assert!(body.get("monitor_targets_version").is_none());
+                } else {
+                    assert_eq!(body["latency_targets_version"], "l1");
+                    assert_eq!(body["monitor_targets_version"], "m1");
+                }
+                let reply = match turn {
+                    0 => {
+                        json!({"runtime_config":null,"latency_targets_version":"l1","latency_targets":[latency_target()],"monitor_targets_version":"m1","monitor_targets":[monitor_target()]})
+                    }
+                    1 => {
+                        json!({"runtime_config":null,"latency_targets_version":"l1","latency_targets_unchanged":true,"monitor_targets_version":"m1","monitor_targets_unchanged":true})
+                    }
+                    _ => {
+                        json!({"runtime_config":null,"latency_targets_version":"l2","latency_targets":[],"monitor_targets_version":"m2","monitor_targets":[]})
+                    }
+                };
+                respond(&mut socket, 200, reply).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (signals, _rx) = mpsc::channel(4);
+        let mut sync = SyncState::new(&cfg);
+        assert!(sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
+        assert_eq!(sync.direct.snapshot().latency, vec![latency_target()]);
+        assert_eq!(sync.direct.snapshot().monitors, vec![monitor_target()]);
+        assert!(!sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
+        assert_eq!(sync.direct.snapshot().latency, vec![latency_target()]);
+        assert_eq!(sync.direct.snapshot().monitors, vec![monitor_target()]);
+        assert!(sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
+        assert!(
+            sync.direct.snapshot().latency.is_empty() && sync.direct.snapshot().monitors.is_empty()
+        );
+        assert_eq!(
+            sync.direct.snapshot().monitor_targets_version.as_deref(),
+            Some("m2")
+        );
+        server.await.unwrap();
+    }
 
     const ORIGINAL_CONFIG: &str = r#"{"sample_interval_secs":5,"report_interval_secs":60,"include_nics":[],"exclude_nics":[],"include_mounts":[],"exclude_mounts":[],"auto_update":false}"#;
     const REVISION: &str = "0123456789abcdef0123456789abcdef";

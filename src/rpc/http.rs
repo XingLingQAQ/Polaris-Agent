@@ -40,6 +40,24 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
+    pub async fn send_direct(&self, batch: &crate::direct::Batch) -> Result<()> {
+        if self.insecure_https {
+            anyhow::bail!("HTTP fallback cannot honor --insecure for HTTPS");
+        }
+        let mut url = url::Url::parse(&self.url)?;
+        url.set_path(&url.path().replacen("/push/", batch.kind.path(), 1));
+        let response = self.client.post(url).json(&batch.params()).send().await
+            .map_err(reqwest::Error::without_url).context("direct HTTP report failed")?;
+        let status = response.status().as_u16();
+        let rejection = crate::retry::Rejection::from_response(&response);
+        let bytes = crate::probes::read_limited(response, 64 * 1024).await?;
+        if crate::direct::stale_http(batch.kind, status, &bytes) {
+            return Err(crate::direct::MonitorTargetStale.into());
+        }
+        if !(200..300).contains(&status) { return Err(rejection.into()); }
+        crate::direct::validate_ack(&serde_json::from_slice(&bytes)?, batch.samples.len())
+    }
+
     pub fn new(cfg: &Config) -> Result<Self> {
         let endpoints = endpoint::derive(cfg)?;
         let proxy = Proxy::for_url(&endpoints.http_push)

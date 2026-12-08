@@ -1,0 +1,224 @@
+use super::*;
+use crate::direct::tests::{latency_target, monitor_target, read_request, respond};
+
+fn outcome() -> Outcome {
+    Outcome {
+        status: 1,
+        status_code: 200,
+        latency_ms: Some(7),
+        message: "测🛰".repeat(200),
+        days_left: Some(20.5),
+        records: Some(vec!["界".repeat(2000); 70]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn monitor_details_are_type_specific_and_text_is_bounded_by_utf8_bytes() {
+    for kind in ["http", "tcp", "dns", "tls", "http_chain"] {
+        let mut target = monitor_target();
+        target.kind = kind.into();
+        let sample = sample(&target, 120, outcome(), AddonResults::default()).unwrap();
+        let value = serde_json::to_value(sample).unwrap();
+        assert_eq!(value["monitor_id"], "monitor");
+        assert_eq!(value["source_version"], "source-1");
+        assert_eq!(value["scheduled_at"], 120);
+        assert!(value["observed_at"].is_u64());
+        assert_eq!(value["status"], 1);
+        assert_eq!(value["latency_ms"], 7);
+        assert_eq!(value["status_code"], 200);
+        assert!(value["message"].as_str().unwrap().len() <= 512);
+        assert_eq!(value.get("days_left").is_some(), kind == "tls");
+        assert_eq!(value.get("records").is_some(), kind == "dns");
+        assert!(value.get("steps").is_none() && value.get("addons").is_none());
+        assert!(value.get("run_id").is_none() && value.get("lease_token").is_none());
+        if kind == "dns" {
+            let records = value["records"].as_array().unwrap();
+            assert_eq!(records.len(), 64);
+            assert!(records.iter().all(|r| r.as_str().unwrap().len() <= 4096));
+        }
+    }
+    assert_eq!(direct::utf8_text("ab🛰中", 5), "ab");
+    assert_eq!(direct::utf8_text("ab🛰中", 6), "ab🛰");
+    let mut target = monitor_target();
+    target.kind = "tls".into();
+    let mut failed = outcome();
+    failed.status = 0;
+    failed.days_left = None;
+    let value =
+        serde_json::to_value(sample(&target, 120, failed, AddonResults::default()).unwrap())
+            .unwrap();
+    assert_eq!(value["status"], 0);
+    assert!(value.get("days_left").is_none());
+}
+
+#[test]
+fn addons_only_include_enabled_keys_and_exact_per_kind_fields() {
+    for ssl in [0, 1] {
+        for domain in [0, 1] {
+            for dns in [0, 1] {
+                let mut target = monitor_target();
+                target.check_ssl = ssl;
+                target.check_domain = domain;
+                target.check_dns = dns;
+                let reading = |tls_valid| AddonResult {
+                    status: 2,
+                    days_left: None,
+                    message: "域🛰".repeat(300),
+                    observed_at: 120,
+                    tls_valid,
+                    records: Some(vec!["文".repeat(800); 70]),
+                    rcode: Some("NOERROR".into()),
+                };
+                let addons = AddonResults {
+                    ssl: Some(reading(Some(false))),
+                    domain: Some(reading(None)),
+                    dns: Some(reading(None)),
+                };
+                let value =
+                    serde_json::to_value(sample(&target, 120, outcome(), addons).unwrap()).unwrap();
+                if ssl + domain + dns == 0 {
+                    assert!(value.get("addons").is_none());
+                    continue;
+                }
+                let addons = value["addons"].as_object().unwrap();
+                assert_eq!(addons.len(), (ssl + domain + dns) as usize);
+                for (kind, flag, count) in [("ssl", ssl, 5), ("domain", domain, 4), ("dns", dns, 5)]
+                {
+                    if flag == 0 {
+                        assert!(!addons.contains_key(kind));
+                        continue;
+                    }
+                    let value = &addons[kind];
+                    assert_eq!(value.as_object().unwrap().len(), count);
+                    assert_eq!(value["status"], 2);
+                    assert_eq!(value["observed_at"], 120);
+                    assert!(value["message"].as_str().unwrap().len() <= 512);
+                    if kind == "dns" {
+                        assert!(value.get("days_left").is_none());
+                        assert_eq!(value["records"].as_array().unwrap().len(), 64);
+                        assert!(value["records"].as_array().unwrap().iter().all(|r| r
+                            .as_str()
+                            .unwrap()
+                            .len()
+                            <= 2048));
+                        assert_eq!(value["rcode"], "NOERROR");
+                    } else {
+                        assert!(value["days_left"].is_null());
+                    }
+                    if kind == "ssl" {
+                        assert_eq!(value["tls_valid"], false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn latency_reuses_tcp_and_reports_connection_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = latency_target();
+    target.target = listener.local_addr().unwrap().to_string();
+    let client = reqwest::Client::new();
+    let sample = execute_latency(&client, target.clone()).await;
+    assert!(sample.success && sample.latency_ms.unwrap().is_finite() && sample.error.is_none());
+    assert!(sample.observed_at <= direct::now() && sample.observed_at + 1 >= direct::now());
+    drop(listener);
+    let sample = execute_latency(&client, target).await;
+    assert!(!sample.success && sample.latency_ms.is_none() && sample.error.is_some());
+}
+
+#[tokio::test]
+async fn monitor_executes_method_options_status_keyword_and_timeout() {
+    for (body, status, keyword, expected_status) in [
+        ("needle", 201, "needle", "201"),
+        ("missing", 201, "needle", "201"),
+        ("needle", 202, "needle", "201"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut target = monitor_target();
+        target.target = format!("http://{}", listener.local_addr().unwrap());
+        target.method = "POST".into();
+        target.expected_status = expected_status.into();
+        target.keyword = Some(keyword.into());
+        target.options =
+            serde_json::from_value(json!({"body":"{\"input\":1}","headers":{"x-probe":"present"}}))
+                .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (path, request) = read_request(&mut socket).await;
+            assert!(path.starts_with("POST / "));
+            assert_eq!(request, json!({"input":1}));
+            respond(&mut socket, status, json!({"data":body})).await;
+        });
+        let sample = execute_monitor(
+            &reqwest::Client::new(),
+            target,
+            direct::monitor_slot(direct::now(), 60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sample.status, u8::from(body == "needle" && status == 201));
+        assert_eq!(sample.status_code, status);
+        server.await.unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = monitor_target();
+    target.target = format!("http://{}", listener.local_addr().unwrap());
+    target.timeout_ms = 20;
+    let started = Instant::now();
+    let sample = execute_monitor(&reqwest::Client::new(), target, 120)
+        .await
+        .unwrap();
+    assert_eq!(sample.status, 0);
+    assert!(!sample.message.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn http_chain_steps_have_exact_wire_keys() {
+    let mut target = monitor_target();
+    target.kind = "http_chain".into();
+    target.options=serde_json::from_value(json!({"steps":[{"name":"first","url":"http://127.0.0.1/","method":"GET","expected_status":"200-299"},{"url":"http://127.0.0.1/","method":"GET"}]})).unwrap();
+    let sample = execute_monitor(&reqwest::Client::new(), target, 120)
+        .await
+        .unwrap();
+    let value = serde_json::to_value(sample).unwrap();
+    let steps = value["steps"].as_array().unwrap();
+    assert!(!steps.is_empty());
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step.as_object().unwrap().len(), 6);
+        for key in ["index", "name", "ok", "statusCode", "latencyMs", "message"] {
+            assert!(step.get(key).is_some());
+        }
+        assert_eq!(step["index"], index + 1);
+        assert!(step["message"].as_str().unwrap().len() <= 512);
+    }
+    assert!(value.get("days_left").is_none() && value.get("records").is_none());
+}
+
+#[tokio::test]
+async fn dns_addon_executes_and_disabled_addons_are_absent() {
+    let mut target = monitor_target();
+    target.kind = "dns".into();
+    target.target = "localhost".into();
+    target.check_dns = 1;
+    target.options =
+        serde_json::from_value(json!({"dns":{"recordType":"A","expected":"127.0.0.1"}})).unwrap();
+    let sample = execute_monitor(
+        &reqwest::Client::new(),
+        target,
+        direct::monitor_slot(direct::now(), 60),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sample.status, 1);
+    let addons = sample.addons.unwrap();
+    assert_eq!(addons.as_object().unwrap().len(), 1);
+    assert_eq!(addons["dns"]["status"], 1);
+    assert!(addons["dns"]["records"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("127.0.0.1")));
+}

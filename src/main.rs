@@ -462,6 +462,13 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
                     sampling.latest = record_aggregate(snapshot, at, &mut sampling.aggregator, &mut sampling.finalized);
                 }
                 signal = next_signal(&mut signal_rx) => match signal {
+                    Signal::DirectReport(report) => {
+                        let result = match report.batch(cfg.allow_probes) {
+                            Some(batch) => http.send_direct(batch).await,
+                            None => Err(anyhow::anyhow!("direct batch expired or invalidated")),
+                        };
+                        report.complete(result);
+                    }
                     Signal::Reconfigure(request) => {
                         if let Some((next, applied)) = request.claim_and_commit() {
                             apply_reconfiguration(&mut cfg, *next, &mut extras, &mut sampling, &mut pending).await;
@@ -566,6 +573,17 @@ async fn session_ws(
                 continue;
             }
             signal = next_signal(signals) => match signal {
+                Signal::DirectReport(report) => {
+                    let Some(batch) = report.batch(cfg.allow_probes) else {
+                        report.complete(Err(anyhow::anyhow!("direct batch expired or invalidated")));
+                        continue;
+                    };
+                    let result = client.send(batch.frame()).await;
+                    let reconnect = result.as_ref().err().filter(|e| !e.is::<polaris_agent::direct::MonitorTargetStale>()).map(|e| anyhow::anyhow!("{e:#}"));
+                    report.complete(result);
+                    if let Some(error) = reconnect { return Err(error); }
+                    continue;
+                }
                 Signal::Reconfigure(request) => {
                     let (report, sent_summaries) = queued_report(latest, finalized);
                     if matches!(client.send_status(report).await, Ok(true)) {
@@ -769,6 +787,14 @@ async fn session_http(
                 return Ok(SessionEnd::Ended);
             }
             signal = next_signal(signals) => match signal {
+                Signal::DirectReport(report) => {
+                    let result = match report.batch(cfg.allow_probes) {
+                        Some(batch) => http.send_direct(batch).await,
+                        None => Err(anyhow::anyhow!("direct batch expired or invalidated")),
+                    };
+                    report.complete(result);
+                    continue;
+                }
                 Signal::Reconfigure(request) => {
                     queue_snapshot(pending, latest);
                     return Ok(SessionEnd::Reconfigured(request));

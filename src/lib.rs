@@ -2,6 +2,7 @@
 //! 库入口，向集成测试公开协议和系统统计模块。
 
 pub mod commands;
+pub mod direct;
 pub mod cli;
 pub mod management;
 pub mod config;
