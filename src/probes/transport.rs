@@ -137,6 +137,17 @@ pub(super) fn host_valid(host: &str) -> bool {
 }
 
 pub(super) fn host_port(target: &str, default: Option<u16>) -> Result<(String, u16)> {
+    let (host, port) = host_and_port(target)?;
+    let port = port.or(default).ok_or_else(|| anyhow::anyhow!("missing port"))?;
+    anyhow::ensure!(port != 0, "invalid port");
+    Ok((host, port))
+}
+
+pub(super) fn tcp_target(target: &str) -> &str {
+    target.strip_prefix("tcp://").unwrap_or(target)
+}
+
+pub(super) fn host_and_port(target: &str) -> Result<(String, Option<u16>)> {
     let target = target.trim();
     if target.is_empty()
         || target.len() > 1024
@@ -176,14 +187,13 @@ pub(super) fn host_port(target: &str, default: Option<u16>) -> Result<(String, u
     }
     let port = match port {
         Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            port.parse::<u16>()?
+            let port = port.parse::<u16>()?;
+            anyhow::ensure!(port != 0, "invalid port");
+            Some(port)
         }
         Some(_) => bail!("invalid port"),
-        None => default.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+        None => None,
     };
-    if port == 0 {
-        bail!("invalid port");
-    }
     Ok((host.trim_end_matches('.').to_ascii_lowercase(), port))
 }
 

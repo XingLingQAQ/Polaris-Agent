@@ -226,6 +226,48 @@ filter_owned_cron() {
   awk -v marker="$CRON_MARKER" 'length($0) >= length(marker) && substr($0, length($0) - length(marker) + 1) == marker { next } { print }'
 }
 
+update_owned_cron() {
+  CRON_DIR=$(mktemp -d "$CFG_DIR/.crontab.XXXXXX") || die "cannot stage crontab update"
+  if LC_ALL=C crontab -l > "$CRON_DIR/current" 2> "$CRON_DIR/error"; then
+    :
+  else
+    cron_status=$?
+    cron_error=$(cat "$CRON_DIR/error") || die "cannot read crontab diagnostics"
+    if [ "$cron_status" -ne 1 ] || [ -s "$CRON_DIR/current" ] ||
+       ! LC_ALL=C awk 'NR != 1 || $0 !~ /^(crontab: )?no crontab for [^[:cntrl:]]+$/ { exit 1 } END { if (NR != 1) exit 1 }' "$CRON_DIR/error"; then
+      die "cannot read crontab (exit $cron_status): $cron_error"
+    fi
+  fi
+  filter_owned_cron < "$CRON_DIR/current" > "$CRON_DIR/next" || die "cannot filter crontab"
+  if [ "$#" -gt 0 ]; then printf '%s\n' "$1" >> "$CRON_DIR/next" || die "cannot stage crontab entry"; fi
+  crontab - < "$CRON_DIR/next" || die "cannot write crontab"
+  rm -rf "$CRON_DIR"
+  CRON_DIR=""
+}
+
+list_agent_pids() {
+  agent_processes=$(ps -ww -e -o pid= -o args=) || die "cannot list processes to confirm Agent shutdown"
+  printf '%s\n' "$agent_processes" | awk -v command="$DEST run --config $CFG" '
+    { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") }
+    $0 == command || index($0, command " ") == 1 { print pid }
+  '
+}
+
+stop_unsupervised_agent() {
+  agent_pids=$(list_agent_pids) || die "cannot find existing Agent processes"
+  for old_pid in $agent_pids; do
+    kill -TERM "$old_pid" || die "cannot stop the existing Agent process $old_pid"
+  done
+  attempts=0
+  while :; do
+    agent_pids=$(list_agent_pids) || die "cannot confirm Agent shutdown"
+    [ -n "$agent_pids" ] || return 0
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 30 ] || die "Agent processes did not stop: $agent_pids"
+    sleep 1
+  done
+}
+
 
 mkdir -p "$BIN_DIR" "$CFG_DIR" 2>/dev/null || die "cannot create $BIN_DIR (need write permission or root)"
 umask 077
@@ -240,6 +282,7 @@ cleanup_install_temp() {
   [ -z "${CFG_MERGED:-}" ] || rm -f "$CFG_MERGED"
   [ -z "${BIN_NEW:-}" ] || rm -f "$BIN_NEW"
   [ -z "${PLIST_NEW:-}" ] || rm -f "$PLIST_NEW"
+  [ -z "${CRON_DIR:-}" ] || rm -rf "$CRON_DIR"
   [ -z "${TMP_DIR:-}" ] || rm -rf "$TMP_DIR"
   if [ "${LOCK_HELD:-0}" = 1 ]; then
     rm -f "$LOCK_DIR/pid"
@@ -273,28 +316,63 @@ if [ "$UNINSTALL" = 1 ]; then
   if [ -e "$CFG_DIR/.polaris-agent-transaction" ] || [ -L "$CFG_DIR/.polaris-agent-transaction" ]; then
     die "unfinished installation transaction; rerun the installer without --uninstall to recover it first"
   fi
-  if [ -f "$CFG_DIR/install.json" ] && [ -x "$DEST" ]; then
-    "$DEST" command unregister --config "$CFG" || die "cannot remove the registered terminal command"
-  fi
   say "→ removing"
-  if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ] && grep -Fxq "$SERVICE_MARKER" "/etc/systemd/system/$SERVICE_NAME.service"; then systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/$SERVICE_NAME.service"; systemctl daemon-reload >/dev/null 2>&1 || true; fi
+  if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ] && grep -Fxq "$SERVICE_MARKER" "/etc/systemd/system/$SERVICE_NAME.service"; then
+    systemctl disable --now "$SERVICE_NAME" || die "cannot stop and disable systemd service $SERVICE_NAME"
+    rm -f "/etc/systemd/system/$SERVICE_NAME.service"
+    systemctl daemon-reload || die "cannot reload systemd configuration"
+  fi
   user_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME.service"
-  if [ -f "$user_unit" ] && grep -Fxq "$SERVICE_MARKER" "$user_unit"; then systemctl --user disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true; rm -f "$user_unit"; systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
+  if [ -f "$user_unit" ] && grep -Fxq "$SERVICE_MARKER" "$user_unit"; then
+    systemctl --user disable --now "$SERVICE_NAME" || die "cannot stop and disable user service $SERVICE_NAME"
+    rm -f "$user_unit"
+    systemctl --user daemon-reload || die "cannot reload user systemd configuration"
+  fi
   if [ "$OS" = "darwin" ]; then
     for plist in "/Library/LaunchDaemons/$SERVICE_NAME.plist" "$HOME/Library/LaunchAgents/$SERVICE_NAME.plist"; do
-      if [ -f "$plist" ] && grep -Fxq "<!-- $SERVICE_MARKER -->" "$plist"; then domain="gui/$(id -u)"; case "$plist" in /Library/LaunchDaemons/*) domain="system" ;; esac; launchctl bootout "$domain" "$plist" >/dev/null 2>&1 || true; rm -f "$plist"; fi
+      if [ -f "$plist" ] && grep -Fxq "<!-- $SERVICE_MARKER -->" "$plist"; then
+        domain="gui/$(id -u)"
+        case "$plist" in /Library/LaunchDaemons/*) domain="system" ;; esac
+        launchctl bootout "$domain" "$plist" || die "cannot stop launchd job $SERVICE_NAME"
+        rm -f "$plist"
+      fi
     done
   fi
-  if [ -f "/etc/init.d/$SERVICE_NAME" ] && grep -Fxq "$SERVICE_MARKER" "/etc/init.d/$SERVICE_NAME"; then rc-service "$SERVICE_NAME" stop >/dev/null 2>&1 || true; rc-update del "$SERVICE_NAME" >/dev/null 2>&1 || true; rm -f "/etc/init.d/$SERVICE_NAME"; fi
-  if [ -f "/etc/supervisor/conf.d/$SERVICE_NAME.conf" ] && grep -Fxq "$SERVICE_MARKER" "/etc/supervisor/conf.d/$SERVICE_NAME.conf"; then rm -f "/etc/supervisor/conf.d/$SERVICE_NAME.conf"; fi
-  if [ -f "/etc/services.d/$SERVICE_NAME/run" ] && grep -Fxq "$SERVICE_MARKER" "/etc/services.d/$SERVICE_NAME/run"; then rm -f "/etc/services.d/$SERVICE_NAME/run"; rmdir "/etc/services.d/$SERVICE_NAME" 2>/dev/null || true; fi
-  [ "$HAVE_CRON" = 1 ] && { crontab -l 2>/dev/null | filter_owned_cron | crontab - 2>/dev/null || true; }
+  if [ -f "/etc/init.d/$SERVICE_NAME" ] && grep -Fxq "$SERVICE_MARKER" "/etc/init.d/$SERVICE_NAME"; then
+    rc-service "$SERVICE_NAME" stop || die "cannot stop OpenRC service $SERVICE_NAME"
+    rc-update del "$SERVICE_NAME" || die "cannot disable OpenRC service $SERVICE_NAME"
+    rm -f "/etc/init.d/$SERVICE_NAME"
+  fi
+  if [ -f "/etc/supervisor/conf.d/$SERVICE_NAME.conf" ] && grep -Fxq "$SERVICE_MARKER" "/etc/supervisor/conf.d/$SERVICE_NAME.conf"; then
+    supervisorctl stop "$SERVICE_NAME" || die "cannot stop supervisor program $SERVICE_NAME"
+    stop_unsupervised_agent
+    supervisorctl remove "$SERVICE_NAME" || die "cannot remove supervisor program $SERVICE_NAME"
+    rm -f "/etc/supervisor/conf.d/$SERVICE_NAME.conf"
+  fi
+  if [ -f "/etc/services.d/$SERVICE_NAME/run" ] && grep -Fxq "$SERVICE_MARKER" "/etc/services.d/$SERVICE_NAME/run"; then
+    s6_service="/etc/services.d/$SERVICE_NAME"
+    if [ -d "/run/service/$SERVICE_NAME" ]; then
+      s6_service="/run/service/$SERVICE_NAME"
+      grep -Fxq "$SERVICE_MARKER" "$s6_service/run" || die "refusing to stop an unrelated live s6 service"
+    fi
+    if [ "$s6_service" = "/run/service/$SERVICE_NAME" ] || [ -d "$s6_service/supervise" ]; then
+      s6-svc -wD -T 30000 -d "$s6_service" || die "cannot stop s6 service $SERVICE_NAME"
+    fi
+    stop_unsupervised_agent
+    rm -f "$s6_service/run" "/etc/services.d/$SERVICE_NAME/run"
+    rmdir "/etc/services.d/$SERVICE_NAME" 2>/dev/null || true
+  fi
+  if [ "$HAVE_CRON" = 1 ]; then update_owned_cron; fi
   if [ -f "$DOCKER_DIR/.$AGENT_NAME-managed" ] && [ "$(cat "$DOCKER_DIR/.$AGENT_NAME-managed")" = "$SERVICE_NAME:$INSTALL_DIR" ]; then
-    (cd "$DOCKER_DIR" && docker compose down >/dev/null 2>&1) || true
+    (cd "$DOCKER_DIR" && docker compose down) || die "cannot stop Docker Compose service $SERVICE_NAME"
     rm -f "$DOCKER_DIR/Dockerfile" "$DOCKER_DIR/compose.yaml" "$DOCKER_DIR/.dockerignore" "$DOCKER_DIR/$AGENT_NAME" "$DOCKER_DIR/.$AGENT_NAME-managed"
     rmdir "$DOCKER_DIR" 2>/dev/null || true
   fi
   if [ -f "$INSTALL_MARKER" ] && [ "$(cat "$INSTALL_MARKER")" = "$SERVICE_NAME:$INSTALL_DIR" ]; then
+    stop_unsupervised_agent
+    if [ -f "$CFG_DIR/install.json" ] && [ -x "$DEST" ]; then
+      "$DEST" command unregister --config "$CFG" || die "cannot remove the registered terminal command"
+    fi
     rm -f "$DEST" "$CFG" "$INSTALL_MARKER" "$CFG_DIR/install.json"
     rmdir "$BIN_DIR" "$CFG_DIR" 2>/dev/null || true
   fi
@@ -366,10 +444,10 @@ if [ -e "$TX_DIR" ] || [ -L "$TX_DIR" ]; then recover_transaction; fi
 if [ "$HAVE_SYSTEMD" = 0 ] && [ "$HAVE_OPENRC" = 1 ] && [ "$IS_ROOT" = 1 ] && { [ "$MODE" = auto ] || [ "$MODE" = system ]; }; then
   command -v supervise-daemon >/dev/null 2>&1 || die "OpenRC requires supervise-daemon; install it before running the installer"
 fi
-EFFECTIVE_SAMPLE="${SAMPLE_INTERVAL:-5}"
-EFFECTIVE_REPORT="${REPORT_INTERVAL:-60}"
-case "$EFFECTIVE_SAMPLE:$EFFECTIVE_REPORT" in *[!0-9:]*|:*|*:) die "intervals must be positive integers" ;; esac
-[ "$EFFECTIVE_SAMPLE" -ge 1 ] && [ "$EFFECTIVE_REPORT" -ge "$EFFECTIVE_SAMPLE" ] && [ "$EFFECTIVE_REPORT" -le 1800 ] || die "require 1 <= sample <= report <= 1800"
+for interval in "$SAMPLE_INTERVAL" "$REPORT_INTERVAL"; do
+  [ -n "$interval" ] || continue
+  case "$interval" in *[!0-9]*|0*) die "intervals must be positive integers without leading zeros" ;; esac
+done
 
 if [ "$HAVE_SYSTEMD" = 1 ] && [ "$IS_ROOT" = 1 ] && [ "$MODE" != user ]; then
   case "$DEST" in /home|/home/*|/root|/root/*|/run/user/*) die "systemd ProtectHome=true hides $DEST; choose a path outside /home, /root, and /run/user" ;; esac
@@ -509,11 +587,9 @@ CFG_NEW=$(mktemp "$CFG_DIR/.config.XXXXXX") || die "cannot stage config in $CFG_
 if [ -n "$SAMPLE_INTERVAL" ]; then printf ',
   "sample_interval": %s' "$SAMPLE_INTERVAL" >> "$CFG_NEW"
 elif [ ! -f "$CFG" ]; then printf ',
-  "sample_interval": %s' "$EFFECTIVE_SAMPLE" >> "$CFG_NEW"; fi
+  "sample_interval": 5' >> "$CFG_NEW"; fi
 if [ -n "$REPORT_INTERVAL" ]; then printf ',
-  "report_interval": %s' "$REPORT_INTERVAL" >> "$CFG_NEW"
-elif [ ! -f "$CFG" ]; then printf ',
-  "report_interval": %s' "$EFFECTIVE_REPORT" >> "$CFG_NEW"; fi
+  "report_interval": %s' "$REPORT_INTERVAL" >> "$CFG_NEW"; fi
 
 for pair in "include_nics:$INCLUDE_NICS" "exclude_nics:$EXCLUDE_NICS" "include_mounts:$INCLUDE_MOUNTS" "exclude_mounts:$EXCLUDE_MOUNTS"; do
   key=${pair%%:*}; value=${pair#*:}
@@ -538,7 +614,7 @@ printf '
 if [ -f "$CFG" ]; then
   command -v python3 >/dev/null 2>&1 || { rm -f "$CFG_NEW" "$TMP"; die "python3 is required to preserve the existing config during upgrade"; }
   CFG_MERGED=$(mktemp "$CFG_DIR/.config-merged.XXXXXX") || { rm -f "$CFG_NEW"; die "cannot stage merged config"; }
-  if ! EFFECTIVE_AUTO_UPDATE=$(python3 - "$CFG" "$CFG_NEW" "$CFG_MERGED" "$ENDPOINT_SET" "$TOKEN_SET" "$EFFECTIVE_SAMPLE" "$EFFECTIVE_REPORT" <<'PY'
+  if ! EFFECTIVE_AUTO_UPDATE=$(python3 - "$CFG" "$CFG_NEW" "$CFG_MERGED" "$ENDPOINT_SET" "$TOKEN_SET" <<'PY'
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as f: saved = json.load(f)
 with open(sys.argv[2], encoding="utf-8") as f: update = json.load(f)
@@ -548,9 +624,11 @@ if (saved.keys() | update.keys()) - allowed: raise ValueError("configuration con
 if sys.argv[4] != "1": update["endpoint"] = saved.get("endpoint", update["endpoint"])
 if sys.argv[5] != "1" and "token" in update: update["token"] = saved.get("token", update["token"])
 saved.update(update)
-sample = saved.get("sample_interval", int(sys.argv[6]))
-report = saved.get("report_interval", int(sys.argv[7]))
-if not isinstance(sample, int) or isinstance(sample, bool) or not isinstance(report, int) or isinstance(report, bool) or not 1 <= sample <= report <= 1800:
+sample = saved.get("sample_interval", 5)
+if type(sample) is not int or not 1 <= sample <= 1800:
+    raise ValueError("require 1 <= sample <= report <= 1800")
+report = saved.get("report_interval", max(60, sample))
+if type(report) is not int or not sample <= report <= 1800:
     raise ValueError("require 1 <= sample <= report <= 1800")
 if not isinstance(saved.get("endpoint"), str) or not saved["endpoint"] or not (isinstance(saved.get("token"), str) and saved["token"]):
     raise ValueError("endpoint and Agent token must be nonempty strings")
@@ -568,6 +646,10 @@ PY
   rm -f "$CFG_NEW"
   CFG_NEW="$CFG_MERGED"
 else
+  EFFECTIVE_SAMPLE="${SAMPLE_INTERVAL:-5}"
+  EFFECTIVE_REPORT="${REPORT_INTERVAL:-$EFFECTIVE_SAMPLE}"
+  if [ -z "$REPORT_INTERVAL" ] && [ "$EFFECTIVE_REPORT" -lt 60 ]; then EFFECTIVE_REPORT=60; fi
+  [ "$EFFECTIVE_SAMPLE" -ge 1 ] && [ "$EFFECTIVE_REPORT" -ge "$EFFECTIVE_SAMPLE" ] && [ "$EFFECTIVE_REPORT" -le 1800 ] || die "require 1 <= sample <= report <= 1800"
   EFFECTIVE_AUTO_UPDATE="${AUTO_UPDATE:-0}"
 fi
 [ "$MODE" != docker ] || [ "$EFFECTIVE_AUTO_UPDATE" != 1 ] || die "automatic updates are disabled in Docker; rebuild and replace the image"
@@ -645,27 +727,6 @@ set_service_tier() {
 TIER=""
 NOTE=""
 SERVICE_MANAGER="manual"
-
-stop_unsupervised_agent() {
-  for old_pid in $(pgrep -f "$DEST" 2>/dev/null || true); do
-    [ "$old_pid" != "$$" ] || continue
-    old_command=$(ps -p "$old_pid" -o args= 2>/dev/null) || continue
-    case "$old_command" in
-      "$DEST run --config $CFG"|"$DEST run --config $CFG "*) ;;
-      *) continue ;;
-    esac
-    if ! kill -TERM "$old_pid" 2>/dev/null; then
-      kill -0 "$old_pid" 2>/dev/null && die "cannot stop the existing Agent process $old_pid"
-      continue
-    fi
-    attempts=0
-    while kill -0 "$old_pid" 2>/dev/null; do
-      attempts=$((attempts + 1))
-      [ "$attempts" -le 30 ] || die "existing Agent process $old_pid did not stop"
-      sleep 1
-    done
-  done
-}
 
 if [ "$MODE" = "manual" ]; then
   SERVICE_MANAGER="manual"
@@ -935,7 +996,7 @@ elif [ "$HAVE_CRON" = 1 ] && [ "$HAVE_SYSTEMD" = 0 ] && [ "$IN_CONTAINER" = 0 ];
   # a thing that happens again.
   # 仅在容器外使用：容器内 crond 通常未运行；即使运行，@reboot 也是
   # 在容器启动时触发，而容器本身不会再次经历这种启动。
-  ( crontab -l 2>/dev/null | filter_owned_cron ;     echo "@reboot $RUN >/dev/null 2>&1 $CRON_MARKER" ) | crontab - 2>/dev/null || true
+  update_owned_cron "@reboot $RUN >/dev/null 2>&1 $CRON_MARKER"
   TIER="B"
   set_service_tier "B"
   stop_unsupervised_agent

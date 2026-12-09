@@ -235,6 +235,19 @@ fn resolve_switch(
     }
 }
 
+fn parse_interval_env(name: &str, value: std::result::Result<String, env::VarError>) -> Result<Option<u64>> {
+    match value {
+        Ok(value) => {
+            let interval: u64 = value.parse()
+                .with_context(|| format!("{name} must be an integer between 1 and 1800"))?;
+            anyhow::ensure!((1..=1800).contains(&interval), "{name} must be between 1 and 1800");
+            Ok(Some(interval))
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {name}")),
+    }
+}
+
 fn resolve_auto_update(cli_or_env: Option<bool>, file: Option<bool>) -> bool {
     cli_or_env.or(file).unwrap_or(false)
 }
@@ -269,6 +282,8 @@ impl Config {
         let (allow_probes, _) = resolve_switch(args.allow_probes, args.no_probes, false, "POLARIS_AGENT_ALLOW_PROBES", file_cfg.allow_probes, true)?;
         let (allow_commands, _) = resolve_switch(args.allow_commands, args.no_commands, false, "POLARIS_AGENT_ALLOW_COMMANDS", file_cfg.allow_commands, true)?;
 
+        let env_sample = parse_interval_env("POLARIS_AGENT_SAMPLE_INTERVAL", env::var("POLARIS_AGENT_SAMPLE_INTERVAL"))?;
+        let env_report = parse_interval_env("POLARIS_AGENT_REPORT_INTERVAL", env::var("POLARIS_AGENT_REPORT_INTERVAL"))?;
         let runtime_overrides = RuntimeOverrides {
             collect_public_ip: lock_public_ip,
             collect_geo: lock_geo,
@@ -279,8 +294,8 @@ impl Config {
             collect_gpus: lock_gpus,
             collect_sensors: lock_sensors,
             collect_containers: lock_containers,
-            sample_interval: args.sample_interval.is_some() || env::var("POLARIS_AGENT_SAMPLE_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).is_some(),
-            report_interval: args.report_interval.is_some() || env::var("POLARIS_AGENT_REPORT_INTERVAL").ok().and_then(|v| v.parse::<u64>().ok()).is_some(),
+            sample_interval: args.sample_interval.is_some() || env_sample.is_some(),
+            report_interval: args.report_interval.is_some() || env_report.is_some(),
             include_nics: args.include_nics.is_some() || env::var("POLARIS_AGENT_INCLUDE_NICS").is_ok(),
             exclude_nics: args.exclude_nics.is_some() || env::var("POLARIS_AGENT_EXCLUDE_NICS").is_ok(),
             include_mounts: args.include_mounts.is_some() || env::var("POLARIS_AGENT_INCLUDE_MOUNTS").is_ok(),
@@ -299,12 +314,6 @@ impl Config {
             .or(file_cfg.token)
             .filter(|value| !value.is_empty())
             .context("token required (--token / POLARIS_AGENT_TOKEN / config.json)")?;
-        let env_sample = env::var("POLARIS_AGENT_SAMPLE_INTERVAL")
-            .ok()
-            .and_then(|v| v.parse().ok());
-        let env_report = env::var("POLARIS_AGENT_REPORT_INTERVAL")
-            .ok()
-            .and_then(|v| v.parse().ok());
         // 显式上报周期不随后端类型调整；仅默认值由探测结果决定。
         // An explicit report interval is never reshaped by the backend type; only the default follows discovery.
         let report_interval_explicit =
@@ -818,6 +827,53 @@ mod tests {
     #[test]
     fn explicit_defaults_override_file_values() {
         assert!(!merge_insecure(Some(false), Some(true)));
+    }
+
+    #[test]
+    fn interval_environment_rejects_invalid_values_and_distinguishes_absence() {
+        for name in ["POLARIS_AGENT_SAMPLE_INTERVAL", "POLARIS_AGENT_REPORT_INTERVAL"] {
+            assert_eq!(parse_interval_env(name, Err(env::VarError::NotPresent)).unwrap(), None);
+            assert_eq!(parse_interval_env(name, Ok("17".into())).unwrap(), Some(17));
+            for value in ["", "abc", "-1", "1.5", "0", "1801", "18446744073709551616"] {
+                assert!(parse_interval_env(name, Ok(value.into())).unwrap_err().to_string().contains(name));
+            }
+            assert!(parse_interval_env(name, Err(env::VarError::NotUnicode(std::ffi::OsString::from("invalid"))))
+                .unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn interval_environment_fixture() {
+        let Ok(case) = env::var("POLARIS_INTERVAL_ENV_TEST") else { return; };
+        let path = env::temp_dir().join(format!("polaris-interval-env-{}.json", std::process::id()));
+        std::fs::write(&path, b"{}").unwrap();
+        let args = CliArgs::try_parse_from(["polaris-agent", "run", "--config", path.to_str().unwrap(), "--endpoint", "https://example.test", "--token", "fixture"]).unwrap();
+        let result = Config::from_args(args);
+        std::fs::remove_file(path).unwrap();
+        if case == "valid" {
+            let cfg = result.unwrap();
+            assert_eq!((cfg.sample_interval_secs, cfg.report_interval_secs), (7, 70));
+            assert!(cfg.runtime_overrides.sample_interval && cfg.runtime_overrides.report_interval);
+            assert!(cfg.report_interval_explicit);
+        } else {
+            assert!(result.unwrap_err().to_string().contains(&case));
+        }
+    }
+
+    #[test]
+    fn interval_environment_sets_config_and_locks_or_returns_named_error() {
+        for case in ["valid", "POLARIS_AGENT_SAMPLE_INTERVAL", "POLARIS_AGENT_REPORT_INTERVAL"] {
+            let mut command = std::process::Command::new(env::current_exe().unwrap());
+            command.args(["--exact", "config::tests::interval_environment_fixture"])
+                .env("POLARIS_INTERVAL_ENV_TEST", case)
+                .env("POLARIS_AGENT_SAMPLE_INTERVAL", "7")
+                .env("POLARIS_AGENT_REPORT_INTERVAL", "70");
+            if case != "valid" { command.env(case, "invalid"); }
+            #[cfg(windows)]
+            { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
     }
 
     #[test]

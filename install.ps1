@@ -44,7 +44,7 @@ $taskName = $ServiceName
 
 if ($Uninstall) {
   $found = @()
-  $owned = (Test-Path $marker) -and ((Get-Content $marker -Raw) -eq "$taskName|$dest")
+  $owned = (Test-Path $marker) -and ((Get-Content $marker -Raw -Encoding UTF8) -eq "$taskName|$dest")
   if ($owned) { $found += $dest,$cfg }
   $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
   if ($task -and $task.Actions.Execute -eq $dest) { $found += "task $taskName" }
@@ -99,9 +99,6 @@ if ($Mode -ne 'manual' -and $existingTask -and $existingTask.Actions.Execute -ne
 if (-not $Endpoint) { Die "an endpoint is required; use -Endpoint URL" }
 if (-not $Token) { $Token = Read-Host "Agent token" }
 if (-not $Token) { Die "an Agent token is required" }
-$effectiveSample = if ($SampleInterval -gt 0) { $SampleInterval } else { 5 }
-$effectiveReport = if ($ReportInterval -gt 0) { $ReportInterval } else { 60 }
-if ($effectiveSample -lt 1 -or $effectiveReport -lt $effectiveSample -or $effectiveReport -gt 1800) { Die 'require 1 <= sample <= report <= 1800' }
 
 # WOW64 reports the shell's architecture; prefer the native architecture.
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -116,7 +113,7 @@ if ($Platform -and $Platform -ne $detectedPlatform) { Die "selected build $Platf
 New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
 if ((Test-Path $dest) -or (Test-Path $cfg)) {
-  if (-not (Test-Path $marker) -or (Get-Content $marker -Raw) -ne "$taskName|$dest") {
+  if (-not (Test-Path $marker) -or (Get-Content $marker -Raw -Encoding UTF8) -ne "$taskName|$dest") {
     $found = @()
     if (Test-Path $dest) { $found += $dest }
     if (Test-Path $cfg)  { $found += $cfg }
@@ -211,13 +208,9 @@ $cfgValues.token = $Token
 if ($AutoUpdate -and $DisableAutoUpdate) { throw 'Choose AutoUpdate or DisableAutoUpdate, not both' }
 if ($AutoUpdate) { $cfgValues.auto_update = $true }
 if ($DisableAutoUpdate) { $cfgValues.auto_update = $false }
-if ($SampleInterval -gt 0 -or $ReportInterval -gt 0) {
-  if ($SampleInterval -gt 0) { $cfgValues.sample_interval = $SampleInterval }
-  if ($ReportInterval -gt 0) { $cfgValues.report_interval = $ReportInterval }
-} elseif (-not (Test-Path $cfg)) {
-  $cfgValues.sample_interval = $effectiveSample
-  $cfgValues.report_interval = $effectiveReport
-}
+if ($PSBoundParameters.ContainsKey('SampleInterval')) { $cfgValues.sample_interval = $SampleInterval }
+elseif (-not (Test-Path $cfg)) { $cfgValues.sample_interval = 5 }
+if ($PSBoundParameters.ContainsKey('ReportInterval')) { $cfgValues.report_interval = $ReportInterval }
 foreach ($name in @('IncludeNics','ExcludeNics','IncludeMounts','ExcludeMounts')) {
   $value = (Get-Variable $name -ValueOnly)
   if ($value) {
@@ -230,7 +223,7 @@ $cfgValues.service_tier = if ($Mode -eq 'manual') { 'C' } else { 'A' }
 $savedValues = @{}
 if (Test-Path $cfg) {
   try {
-    $saved = Get-Content -Path $cfg -Raw | ConvertFrom-Json
+    $saved = Get-Content -Path $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
     $allowed = @('endpoint','token','sample_interval','report_interval','include_nics','exclude_nics','include_mounts','exclude_mounts','insecure','auto_update','collect_public_ip','collect_geo','collect_system_meta','collect_interfaces','collect_mounts','collect_processes','allow_probes','allow_commands','collect_gpus','collect_sensors','collect_containers','container_socket','log_file','runtime_revision','service_tier')
     if ($saved -isnot [PSCustomObject]) { throw 'config must be an object' }
     foreach ($property in $saved.PSObject.Properties) {
@@ -249,10 +242,14 @@ if (Test-Path $cfg) {
 }
 foreach ($key in $cfgValues.Keys) { $savedValues[$key] = $cfgValues[$key] }
 $savedSample = if ($savedValues.ContainsKey('sample_interval')) { $savedValues.sample_interval } else { 5 }
-$savedReport = if ($savedValues.ContainsKey('report_interval')) { $savedValues.report_interval } else { 60 }
-if ($savedSample -isnot [int] -and $savedSample -isnot [long] -or $savedReport -isnot [int] -and $savedReport -isnot [long] -or $savedSample -lt 1 -or $savedReport -lt $savedSample -or $savedReport -gt 1800) {
+if ($savedSample -isnot [int] -and $savedSample -isnot [long] -or $savedSample -lt 1 -or $savedSample -gt 1800) {
   Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
-  Die 'existing config has invalid sample/report intervals'
+  Die 'require 1 <= sample <= report <= 1800'
+}
+$savedReport = if ($savedValues.ContainsKey('report_interval')) { $savedValues.report_interval } else { [Math]::Max(60, $savedSample) }
+if ($savedReport -isnot [int] -and $savedReport -isnot [long] -or $savedReport -lt $savedSample -or $savedReport -gt 1800) {
+  Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+  Die 'require 1 <= sample <= report <= 1800'
 }
 $cfgJson = $savedValues | ConvertTo-Json
 $binaryBackup = Join-Path $destDir ('.binary-backup-' + [guid]::NewGuid().ToString('N') + '.exe')
@@ -323,7 +320,7 @@ try {
   else { [IO.File]::Move($cfgStage, $cfg) }
   $configInstalled = $true
 } finally { Remove-Item -LiteralPath $cfgStage -Force -ErrorAction SilentlyContinue }
-Set-Content -Path $marker -Value "$taskName|$dest" -NoNewline -Encoding ASCII
+Set-Content -Path $marker -Value "$taskName|$dest" -NoNewline -Encoding UTF8
 Say "  config      : $cfg (private ACL)"
 
 $manager = if ($Mode -eq 'manual') { 'manual' } else { 'windows-task' }
@@ -335,7 +332,7 @@ if ($LASTEXITCODE -ne 0) { throw "cannot save installation information" }
 if (-not $NoRegisterCommand) {
   & $dest command register --config $cfg --scope $scope
   if ($LASTEXITCODE -ne 0) { throw "cannot register the terminal command; use -NoRegisterCommand to skip registration" }
-  $registered = (Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json).registration.directory
+  $registered = (Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json).registration.directory
   if ($registered -and ($env:Path.Split(';') -notcontains $registered)) { $env:Path += ';' + $registered }
 }
 if ($Mode -eq 'manual') {

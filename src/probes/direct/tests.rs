@@ -115,6 +115,64 @@ fn addons_only_include_enabled_keys_and_exact_per_kind_fields() {
     }
 }
 
+#[test]
+fn addon_addresses_share_tcp_and_middleware_target_rules() {
+    for (kind, address, options, host, port) in [
+        ("tcp", "tcp://api.example.com:443", json!({}), "api.example.com", Some(443)),
+        ("tcp", "tcp://[::1]:8443", json!({}), "::1", Some(8443)),
+        ("redis", "cache.example.com", json!({}), "cache.example.com", Some(6379)),
+        ("smtp", "mail.example.com", json!({"starttls":true}), "mail.example.com", Some(587)),
+        ("imap", "mail.example.com", json!({"tls":true}), "mail.example.com", Some(993)),
+        ("grpc", "api.example.com", json!({"tls":true}), "api.example.com", Some(443)),
+        ("dns", "api.example.com", json!({}), "api.example.com", None),
+        ("icmp", "api.example.com", json!({}), "api.example.com", None),
+        ("tcp", "api.example.com", json!({}), "api.example.com", None),
+        ("udp", "udp://api.example.com:53", json!({}), "api.example.com", Some(53)),
+        ("http", "https://api.example.com/path", json!({}), "api.example.com", Some(443)),
+        ("websocket", "wss://api.example.com/socket", json!({}), "api.example.com", Some(443)),
+        ("http_chain", "", json!({"steps":[{"url":"https://api.example.com:8443/"}]}), "api.example.com", Some(8443)),
+    ] {
+        let mut target = monitor_target();
+        target.kind = kind.into();
+        target.target = address.into();
+        target.options = options.as_object().unwrap().clone();
+        assert_eq!(addon_host(&target).unwrap(), (host.into(), port), "{kind}: {address}");
+    }
+}
+
+#[tokio::test]
+async fn missing_ssl_port_does_not_block_dns_or_domain_checks() {
+    let mut target = monitor_target();
+    target.kind = "tcp".into();
+    target.target = "localhost".into();
+    target.check_ssl = 1;
+    target.check_dns = 1;
+    target.check_domain = 1;
+    target.options = serde_json::from_value(json!({"dns":{"recordType":"A","expected":"127.0.0.1"}})).unwrap();
+    let results = addons(&reqwest::Client::new(), &target, TokioInstant::now() + Duration::from_secs(5)).await;
+    assert_eq!(results.dns.unwrap().status, 1);
+    assert!(results.ssl.unwrap().message.contains("no port"));
+    assert!(results.domain.unwrap().message.contains("no registrable domain"));
+}
+
+#[tokio::test]
+async fn tcp_probe_deadline_covers_waiting_for_a_banner() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = monitor_target();
+    target.kind = "tcp".into();
+    target.target = format!("tcp://{}", listener.local_addr().unwrap());
+    target.timeout_ms = 40;
+    target.options = serde_json::from_value(json!({"expect":"never"})).unwrap();
+    let client = reqwest::Client::new();
+    let (sample, (mut stream, _)) = tokio::join!(
+        execute_monitor(&client, target, 120),
+        async { listener.accept().await.unwrap() }
+    );
+    assert_eq!(sample.unwrap().status, 0);
+    let mut byte = [0];
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await.unwrap().unwrap(), 0);
+}
+
 #[tokio::test]
 async fn latency_reuses_tcp_and_reports_connection_failure() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -615,14 +615,11 @@ fn executable_version(path: &Path) -> Result<String> {
 pub fn is_container() -> bool {
     #[cfg(target_os = "linux")]
     {
-        Path::new("/.dockerenv").exists()
-            || fs::read_to_string("/proc/1/cgroup")
-                .map(|value| {
-                    value.contains("docker")
-                        || value.contains("containerd")
-                        || value.contains("kubepods")
-                })
-                .unwrap_or(false)
+        container_indicators(
+            Path::new("/.dockerenv").exists(),
+            Path::new("/run/.containerenv").exists(),
+            fs::read_to_string("/proc/1/cgroup").as_deref().unwrap_or(""),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -630,8 +627,26 @@ pub fn is_container() -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn container_indicators(dockerenv: bool, containerenv: bool, cgroup: &str) -> bool {
+    dockerenv || containerenv
+        || ["docker", "containerd", "kubepods", "lxc"].iter().any(|name| cgroup.contains(name))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn container_detection_matches_installer_indicators() {
+        use super::container_indicators;
+        assert!(container_indicators(true, false, ""));
+        assert!(container_indicators(false, true, ""));
+        for group in ["docker/123", "kubepods.slice", "containerd/abc", "lxc/guest", "lxc.payload.guest"] {
+            assert!(container_indicators(false, false, group), "{group}");
+        }
+        assert!(!container_indicators(false, false, "0::/init.scope"));
+        assert!(!container_indicators(false, false, ""));
+    }
+
     #[test]
     fn slow_trickle_download_has_a_total_deadline() {
         use super::*;

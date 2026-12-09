@@ -269,7 +269,7 @@ impl std::fmt::Display for ConnectFailure {
 async fn connect_once(url: &Url, cfg: &Config) -> Result<Ws, ConnectFailure> {
     let connector = tls_connector(cfg.insecure).map_err(ConnectFailure::Transport)?;
 
-    match Proxy::for_url(url) {
+    match Proxy::for_url(url).map_err(ConnectFailure::Transport)? {
         None => {
             let stream = direct_stream(url).await.map_err(ConnectFailure::Transport)?;
             let (ws, _resp) =

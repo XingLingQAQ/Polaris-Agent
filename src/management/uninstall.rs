@@ -1,4 +1,6 @@
 use super::{Installation, Scope};
+#[cfg(any(unix, test))]
+mod processes;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs,
@@ -56,6 +58,11 @@ pub fn execute(config: &Path, options: Options) -> Result<()> {
     }
     check_privileges(&installation)?;
     confirm(&installation, options.yes)?;
+
+    #[cfg(unix)]
+    if matches!(plan.service, Service::Manual | Service::Cron(_)) {
+        processes::stop(&installation)?;
+    }
 
     // The wrapper invokes this binary, so it has to go before the files it
     // points at disappear.
@@ -137,7 +144,7 @@ fn check_privileges(installation: &Installation) -> Result<()> {
 fn plan_for(installation: &Installation) -> Result<Plan> {
     let service = match installation.manager.as_str() {
         "docker" => Service::Docker,
-        "cron" => Service::Cron(cron_marker(&installation.service_name)),
+        "cron" => Service::Cron(cron_marker(installation)),
         "manual" => Service::Manual,
         "systemd" => Service::Supervisor("systemd"),
         "launchd" => Service::Supervisor("launchd"),
@@ -190,8 +197,13 @@ fn plan_for(installation: &Installation) -> Result<Plan> {
     })
 }
 
-fn cron_marker(service_name: &str) -> String {
-    format!("# polaris-agent-managed:{service_name}")
+fn cron_marker(installation: &Installation) -> String {
+    format!("# polaris-agent-managed:{}:{}", installation.service_name,
+        installation.install_dir.as_deref().unwrap_or(Path::new("")).display())
+}
+
+fn owned_cron_line(line: &str, marker: &str) -> bool {
+    line.ends_with(marker)
 }
 
 fn metadata_path(config: &Path) -> PathBuf {
@@ -305,8 +317,9 @@ fn remove_cron(marker: &str) -> Result<()> {
         .arg("-l")
         .output()
         .context("cannot read crontab")?;
-    let text = String::from_utf8_lossy(&listing.stdout);
-    let kept: Vec<&str> = text.lines().filter(|line| !line.contains(marker)).collect();
+    ensure!(listing.status.success(), "cannot read crontab: {}", String::from_utf8_lossy(&listing.stderr).trim());
+    let text = String::from_utf8(listing.stdout).context("crontab is not UTF-8")?;
+    let kept: Vec<&str> = text.lines().filter(|line| !owned_cron_line(line, marker)).collect();
     if kept.len() == text.lines().count() {
         return Ok(());
     }
@@ -594,7 +607,7 @@ fn posix_script(installation: &Installation, plan: &Plan, ready: &Path) -> Resul
         // `crontab -`, which would replace the whole table with nothing.
         // 先确认读取成功，否则失败的空输出写回去会清空整个 crontab。
         Service::Cron(marker) => out.push_str(&format!(
-            "tmp=$(mktemp) || tmp=\nif [ -n \"$tmp\" ] && crontab -l >\"$tmp\" 2>/dev/null; then\n  grep -v -F {} \"$tmp\" | crontab - 2>/dev/null || true\nfi\n[ -z \"$tmp\" ] || rm -f \"$tmp\"\n",
+            "tmp=$(mktemp) || exit 1\nkept=$(mktemp) || {{ rm -f \"$tmp\"; exit 1; }}\ntrap 'rm -f \"$tmp\" \"$kept\"' 0\nif [ -n \"$tmp\" ] && crontab -l >\"$tmp\"; then\n  awk -v marker={} 'length($0) >= length(marker) && substr($0, length($0) - length(marker) + 1) == marker {{ next }} {{ print }}' \"$tmp\" >\"$kept\" && crontab - <\"$kept\" || exit 1\nelse\n  exit 1\nfi\n",
             quote(marker)
         )),
         Service::Manual => {}
@@ -720,7 +733,7 @@ mod tests {
         record
     }
 
-    fn temp_root(name: &str) -> std::path::PathBuf {
+    pub(super) fn temp_root(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "polaris-uninstall-{}-{name}-{:?}",
             std::process::id(),
@@ -748,6 +761,28 @@ mod tests {
             }
         }
         resolved
+    }
+
+    #[test]
+    fn cron_ownership_requires_the_complete_service_and_install_directory_suffix() {
+        let root = temp_root("cron-marker");
+        let mut record = installation(&root, "cron");
+        assert_eq!(cron_marker(&record), "# polaris-agent-managed:polaris-test:");
+        record.install_dir = Some(PathBuf::from("/opt/polaris one"));
+        let marker = cron_marker(&record);
+        assert_eq!(marker, "# polaris-agent-managed:polaris-test:/opt/polaris one");
+        assert!(owned_cron_line(&format!("@reboot agent {marker}"), &marker));
+        for line in [
+            "@reboot agent # polaris-agent-managed:polaris-test:/opt/polaris two",
+            "@reboot agent # polaris-agent-managed:polaris-test-other:/opt/polaris one",
+            "@reboot agent # polaris-agent-managed:polaris-test:/opt/polaris one-more",
+            "@reboot agent # polaris-agent-managed:polaris-test",
+            &format!("@reboot echo '{marker}'"),
+            &format!("@reboot agent {marker} trailing"),
+        ] {
+            assert!(!owned_cron_line(line, &marker), "{line}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -795,6 +830,52 @@ mod tests {
         assert!(error.to_string().contains("unfinished installation transaction"));
         assert!(record.config.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_process_fixture() {
+        let Some(ready) = std::env::var_os("POLARIS_UNINSTALL_PROCESS_FIXTURE") else { return; };
+        fs::write(ready, b"ready").unwrap();
+        loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_uninstall_stops_only_the_installed_executable_before_removal() {
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let spawn = |record: &Installation, ready: &Path| {
+            fs::copy(std::env::current_exe().unwrap(), &record.executable).unwrap();
+            let child = Child(Command::new(&record.executable)
+                .args(["--exact", "management::uninstall::tests::agent_process_fixture"])
+                .env("POLARIS_UNINSTALL_PROCESS_FIXTURE", ready)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn().unwrap());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(std::time::Instant::now() < deadline, "fixture did not start");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child
+        };
+        let root = temp_root("running");
+        let other_root = temp_root("running-neighbor");
+        let record = installation(&root, "manual");
+        let other_record = installation(&other_root, "manual");
+        let mut child = spawn(&record, &root.join("ready"));
+        let mut neighbor = spawn(&other_record, &other_root.join("ready"));
+        execute(&record.config, Options { yes: true, dry_run: false }).unwrap();
+        assert!(child.0.try_wait().unwrap().is_some());
+        assert!(neighbor.0.try_wait().unwrap().is_none());
+        assert!(!record.executable.exists() && !record.config.exists());
+        assert!(other_record.executable.exists() && other_record.config.exists());
+        drop(child);
+        drop(neighbor);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other_root).unwrap();
     }
 
     #[test]

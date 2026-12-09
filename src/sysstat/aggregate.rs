@@ -55,6 +55,12 @@ pub struct MinuteAggregator {
 }
 
 impl MinuteAggregator {
+    pub fn reset_network_baseline(&mut self) {
+        self.prev_up = None;
+        self.prev_down = None;
+        self.prev_observed_at = None;
+    }
+
     pub fn push(
         &mut self,
         observed_at: i64,
@@ -109,9 +115,7 @@ impl MinuteAggregator {
             self.prev_down = Some(down);
             self.prev_observed_at = Some(observed_at);
         } else {
-            self.prev_up = None;
-            self.prev_down = None;
-            self.prev_observed_at = None;
+            self.reset_network_baseline();
         }
         if let (Some(load1), Some(load5)) = (sample.load1, sample.load5) {
             if load1.is_finite() && load5.is_finite() {
@@ -188,6 +192,24 @@ mod tests {
         assert_eq!(result.mem_pct_max, Some(50.0));
         assert_eq!(result.net_up_bytes, Some(80));
         assert_eq!(result.net_down_bytes, Some(60));
+    }
+
+    #[test]
+    fn network_filter_reset_preserves_aggregates_but_skips_cross_filter_delta() {
+        let mut agg = MinuteAggregator::default();
+        agg.push(120, sample(Some(10.0), Some(20.0), Some(100), Some(200)));
+        agg.push(125, sample(Some(30.0), Some(40.0), Some(180), Some(260)));
+        agg.reset_network_baseline();
+        agg.push(130, sample(Some(50.0), Some(60.0), Some(9000), Some(8000)));
+        agg.push(135, sample(Some(70.0), Some(80.0), Some(9010), Some(8020)));
+        let result = agg.finish().unwrap();
+        assert_eq!(result.sample_count, 4);
+        assert_eq!(result.cpu_avg, Some(40.0));
+        assert_eq!(result.mem_pct_avg, Some(50.0));
+        assert_eq!(result.net_up_bytes, Some(90));
+        assert_eq!(result.net_down_bytes, Some(80));
+        assert_eq!(result.network_duration_sec, 10);
+        assert_eq!(result.duration_sec, 15);
     }
 
     #[test]

@@ -27,6 +27,7 @@ const WS_ATTEMPTS_BEFORE_FALLBACK: u32 = 3;
 /// Interval for WebSocket recovery checks while reporting over HTTP.
 /// HTTP 上报期间检查 WebSocket 恢复的间隔。
 const WS_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_SUMMARIES_PER_REPORT: usize = 32;
 const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(86_400);
 
@@ -254,6 +255,7 @@ struct SamplingState {
     sampler_task: AbortOnDrop,
     hardware: sysstat::hardware::HardwareTelemetry,
     hardware_settings: (bool, bool, bool),
+    network_filters: (Vec<String>, Vec<String>),
 }
 
 fn start_sampler(mut sampler: sysstat::Sampler, interval_secs: u64, hardware: sysstat::hardware::HardwareReader) -> (tokio::sync::mpsc::Receiver<(sysstat::SysSnapshot, i64)>, AbortOnDrop) {
@@ -298,13 +300,18 @@ impl SamplingState {
         hardware.reader().apply(&mut snapshot);
         let latest = record_aggregate(snapshot, observed_at(), &mut aggregator, &mut finalized);
         let (samples, sampler_task) = start_sampler(sampler, cfg.sample_interval_secs, hardware.reader());
-        Self { aggregator, finalized, latest, samples, sampler_task, hardware, hardware_settings: (cfg.collect_gpus, cfg.collect_sensors, cfg.collect_containers) }
+        Self { aggregator, finalized, latest, samples, sampler_task, hardware, hardware_settings: (cfg.collect_gpus, cfg.collect_sensors, cfg.collect_containers), network_filters: (cfg.include_nics.clone(), cfg.exclude_nics.clone()) }
     }
 
     async fn reconfigure(&mut self, cfg: &Config) {
         self.sampler_task.0.abort();
         let _ = (&mut self.sampler_task.0).await;
         drain_samples(&mut self.samples, &mut self.aggregator, &mut self.finalized, &mut self.latest);
+        let filters = (cfg.include_nics.clone(), cfg.exclude_nics.clone());
+        if filters != self.network_filters {
+            self.aggregator.reset_network_baseline();
+            self.network_filters = filters;
+        }
         let settings = (cfg.collect_gpus, cfg.collect_sensors, cfg.collect_containers);
         if settings != self.hardware_settings {
             self.hardware = sysstat::hardware::HardwareTelemetry::start(cfg.collect_gpus, cfg.collect_sensors)
@@ -554,26 +561,7 @@ async fn session_ws(
 
     // Announce current identity before flushing queued reports.
     // 发送积压上报前先声明当前身份。
-    if !pending.is_empty() {
-        let queued = pending.take();
-        let count = queued.len();
-        let mut deferred = Vec::new();
-        let mut iter = queued.into_iter();
-        while let Some(frame) = iter.next() {
-            match client.send_status(frame.clone()).await {
-                Ok(true) => {},
-                Ok(false) => deferred.push(frame),
-                Err(e) => {
-                    deferred.push(frame);
-                    deferred.extend(iter);
-                    pending.restore_front(deferred);
-                    return Err(e);
-                }
-            }
-        }
-        restore_deferred(pending, deferred);
-        info!(frames = count, "replayed queued frames");
-    }
+    replay_pending_ws(&mut client, pending).await?;
 
     let SamplingState { aggregator, finalized, latest, samples, sampler_task, .. } = sampling;
     drain_samples(samples, aggregator, finalized, latest);
@@ -595,6 +583,10 @@ async fn session_ws(
         flush_final_ws(&mut client, finalized, latest).await;
         return Ok(SessionEnd::Updated);
     }
+    let mut pending_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + PENDING_RETRY_INTERVAL, PENDING_RETRY_INTERVAL,
+    );
+    pending_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive = tokio::time::interval(Duration::from_secs(30));
     let mut http_methods = std::collections::HashSet::new();
     let http = HttpTransport::new(cfg)?;
@@ -612,6 +604,10 @@ async fn session_ws(
                     flush_final_ws(&mut client, finalized, latest).await;
                     return Ok(SessionEnd::Updated);
                 }
+                continue;
+            }
+            _ = pending_ticker.tick() => {
+                replay_pending_ws(&mut client, pending).await?;
                 continue;
             }
             frame = client.next_frame() => {
@@ -684,6 +680,28 @@ async fn session_ws(
             return Ok(SessionEnd::Updated);
         }
     }
+}
+
+async fn replay_pending_ws(client: &mut AgentClient, pending: &mut FrameQueue) -> anyhow::Result<()> {
+    let queued = pending.take();
+    let count = queued.len();
+    let mut deferred = Vec::new();
+    let mut iter = queued.into_iter();
+    while let Some(frame) = iter.next() {
+        match client.send_status(frame.clone()).await {
+            Ok(true) => {},
+            Ok(false) => deferred.push(frame),
+            Err(error) => {
+                deferred.push(frame);
+                deferred.extend(iter);
+                pending.restore_front(deferred);
+                return Err(error);
+            }
+        }
+    }
+    restore_deferred(pending, deferred);
+    if count != 0 { info!(frames = count, "replayed queued frames"); }
+    Ok(())
 }
 
 async fn send_direct_ws(
@@ -971,6 +989,37 @@ mod tests {
             container_socket: None,
             allow_probes: true,
             allow_commands: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_reconfiguration_resets_only_changed_network_filter_baselines() {
+        for changed in ["include", "exclude", "interval"] {
+            let mut cfg = telemetry_config();
+            let mut sampling = SamplingState::new(&cfg).await;
+            sampling.sampler_task.0.abort();
+            sampling.aggregator = sysstat::MinuteAggregator::default();
+            sampling.finalized.push_back(summary(60));
+            let sample = |up| sysstat::AggregateSample {
+                cpu: Some(30.0), mem_pct: Some(40.0), load1: Some(1.0), load5: Some(2.0),
+                net_up_total: Some(up), net_down_total: Some(up),
+            };
+            sampling.aggregator.push(120, sample(100));
+            sampling.aggregator.push(125, sample(150));
+            match changed {
+                "include" => cfg.include_nics = vec!["eth0".into()],
+                "exclude" => cfg.exclude_nics = vec!["eth1".into()],
+                _ => cfg.sample_interval_secs = 10,
+            }
+            sampling.reconfigure(&cfg).await;
+            sampling.aggregator.push(130, sample(1000));
+            sampling.aggregator.push(135, sample(1010));
+            let result = sampling.aggregator.finish().unwrap();
+            assert_eq!(result.net_up_bytes, Some(if changed == "interval" { 910 } else { 60 }));
+            assert_eq!(result.sample_count, 4);
+            assert_eq!(result.cpu_avg, Some(30.0));
+            assert_eq!(result.mem_pct_avg, Some(40.0));
+            assert_eq!(sampling.finalized.back().unwrap().bucket_ts, 60);
         }
     }
 
@@ -1321,6 +1370,57 @@ mod tests {
         let queued = pending.take();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].params["sequence"], 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_retries_deferred_frames_during_the_same_session() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = telemetry_config();
+        cfg.endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        cfg.report_interval_secs = 60;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut initial = None;
+            for index in 0..7 {
+                let request: serde_json::Value = loop {
+                    match ws.next().await.unwrap().unwrap() {
+                        Message::Text(text) => break serde_json::from_str(&text).unwrap(),
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        frame => panic!("unexpected frame: {frame:?}"),
+                    }
+                };
+                match index {
+                    1 | 4 | 6 => assert_eq!(request["params"]["sequence"], 1),
+                    2 => assert_eq!(request["params"]["sequence"], 2),
+                    3 => initial = Some(request["params"].clone()),
+                    5 => assert_eq!(Some(&request["params"]), initial.as_ref()),
+                    _ => assert_eq!(request["method"], "basicReport"),
+                }
+                ws.send(Message::Text(serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"ack":true, "ignored":false, "deferred":matches!(index, 1 | 3 | 4)}
+                }).to_string())).await.unwrap();
+            }
+            ws.close(None).await.unwrap();
+        });
+        let mut pending = FrameQueue::default();
+        for sequence in 1..=2 {
+            pending.push(rpc::RpcRequest::notification("report", serde_json::json!({"sequence":sequence})));
+        }
+        let mut sampling = SamplingState::new(&cfg).await;
+        let mut schedule = UpdateSchedule::default();
+        let (_sender, mut signals) = tokio::sync::mpsc::channel(1);
+        let mut retry = Retry::new(RESTART_PAUSE, Duration::from_secs(60));
+        let result = tokio::time::timeout(Duration::from_secs(25), session_ws(
+            &cfg, &sysstat::AgentExtras::fallback(), &mut pending, &mut sampling,
+            None, &mut schedule, &mut signals, &mut retry,
+        )).await;
+        assert!(result.unwrap().is_err());
+        assert!(pending.is_empty());
         server.await.unwrap();
     }
 

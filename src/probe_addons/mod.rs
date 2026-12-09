@@ -1,4 +1,5 @@
 pub(crate) mod ssl;
+mod domain;
 
 use crate::util::bounded_text;
 use anyhow::{anyhow, bail, Result};
@@ -228,13 +229,11 @@ fn dns_reading(response: &Value, request: &DnsRequest) -> Result<AddonResult> {
 static RDAP_BOOTSTRAP: OnceCell<Value> = OnceCell::const_new();
 
 async fn check_domain(client: &reqwest::Client, request: &DomainRequest) -> Result<AddonResult> {
-    if request.domain.is_empty() {
-        bail!("target has no registrable domain");
-    }
+    let domain = domain::registrable_domain(&request.domain)?;
     let bootstrap = RDAP_BOOTSTRAP
         .get_or_try_init(|| json(client, "https://data.iana.org/rdap/dns.json", &[]))
         .await?;
-    let tld = request.domain.rsplit('.').next().unwrap_or_default();
+    let tld = domain.rsplit('.').next().ok_or_else(|| anyhow!("target has no registrable domain"))?;
     let services = bootstrap
         .get("services")
         .and_then(Value::as_array)
@@ -256,7 +255,7 @@ async fn check_domain(client: &reqwest::Client, request: &DomainRequest) -> Resu
         .filter(|base| base.starts_with("https://"))
         .take(3)
     {
-        let url = format!("{}/domain/{}", base.trim_end_matches('/'), request.domain);
+        let url = format!("{}/domain/{}", base.trim_end_matches('/'), domain);
         match json(client, &url, &[]).await {
             Ok(value) => match domain_expiry(&value) {
                 Some(expiry) => {
@@ -270,7 +269,7 @@ async fn check_domain(client: &reqwest::Client, request: &DomainRequest) -> Resu
                         days_left: Some(days),
                         message: format!(
                             "Domain: {} · expires {} · {} days left",
-                            request.domain,
+                            domain,
                             OffsetDateTime::from_unix_timestamp(expiry)?.date(),
                             days.round()
                         ),

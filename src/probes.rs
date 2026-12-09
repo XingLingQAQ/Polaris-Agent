@@ -21,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     sync::{mpsc, oneshot},
     time::Instant as TokioInstant,
 };
 use url::Url;
+#[cfg(test)]
+use tokio::net::TcpStream;
 
 use crate::{
     commands::{self, Action, Command, CommandResultBody, Signal},
@@ -966,33 +967,13 @@ fn fixture_http_client() -> reqwest::Client {
 }
 
 async fn run_tcp(job: &Probe) -> Outcome {
-    let target = job.target.strip_prefix("tcp://").unwrap_or(&job.target);
-    let parsed = if let Some(v6) = target.strip_prefix('[').and_then(|v| v.split_once("]:")) {
-        (v6.0.to_owned(), v6.1.parse::<u16>().ok())
-    } else if let Some((host, port)) = target.rsplit_once(':') {
-        (host.to_owned(), port.parse::<u16>().ok())
-    } else {
-        return down("invalid TCP target");
+    let (host, port) = match transport::host_port(transport::tcp_target(&job.target), None) {
+        Ok(address) => address,
+        Err(error) => return down(&format!("invalid TCP target: {error}")),
     };
-    let Some(port) = parsed.1.filter(|p| *p > 0) else {
-        return down("invalid TCP port");
-    };
-    let addrs = match tokio::net::lookup_host((parsed.0.as_str(), port)).await {
-        Ok(addrs) => addrs.collect::<Vec<_>>(),
-        Err(_) => return down("TCP host did not resolve"),
-    };
-    if addrs.is_empty() {
-        return down("TCP host did not resolve");
-    }
-    let mut stream = None;
-    for addr in addrs {
-        if let Ok(connected) = TcpStream::connect(addr).await {
-            stream = Some(connected);
-            break;
-        }
-    }
-    let Some(mut stream) = stream else {
-        return down("TCP connection failed");
+    let mut stream = match crate::rpc::tcp::connect(&host, port).await {
+        Ok(stream) => stream,
+        Err(error) => return down(&format!("TCP connection failed: {error}")),
     };
     if let Some(send) = job
         .options

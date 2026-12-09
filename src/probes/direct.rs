@@ -38,7 +38,7 @@ pub(crate) async fn execute_latency(
     DirectLatencySample::measured(target.id, target.target_version, direct::now(), result)
 }
 
-fn addon_host(target: &DirectMonitorProbeTarget) -> Result<(String, u16)> {
+fn addon_host(target: &DirectMonitorProbeTarget) -> Result<(String, Option<u16>)> {
     if matches!(target.kind.as_str(), "http" | "websocket" | "http_chain") {
         let address = if target.kind == "http_chain" {
             target
@@ -60,13 +60,18 @@ fn addon_host(target: &DirectMonitorProbeTarget) -> Result<(String, u16)> {
             .to_owned();
         return Ok((
             host,
-            url.port_or_known_default().context("target has no port")?,
+            url.port_or_known_default(),
         ));
     }
-    if matches!(target.kind.as_str(), "dns" | "icmp") {
-        return Ok((target.target.clone(), 443));
-    }
-    transport::host_port(&target.target, None)
+    let address = match target.kind.as_str() {
+        "tcp" => transport::tcp_target(&target.target),
+        "udp" => target.target.strip_prefix("udp://").unwrap_or(&target.target),
+        _ => &target.target,
+    };
+    let (host, port) = transport::host_and_port(address)?;
+    let default = middleware::KINDS.contains(&target.kind.as_str())
+        .then(|| middleware::port(&target.kind, &Value::Object(target.options.clone())));
+    Ok((host, port.or(default)))
 }
 
 async fn addons(
@@ -88,7 +93,7 @@ async fn addons(
         }
     };
     let requests = AddonRequest {
-        ssl: (target.check_ssl != 0).then(|| SslRequest {
+        ssl: port.filter(|_| target.check_ssl != 0).map(|port| SslRequest {
             host: host.clone(),
             port,
             warn_days: target.warn_days,
@@ -121,6 +126,9 @@ async fn addons(
     };
     let (mut results, dns) =
         tokio::join!(crate::probe_addons::run(client, &requests, deadline), dns);
+    if target.check_ssl != 0 && port.is_none() {
+        results.ssl = Some(AddonResult::failed("SSL", "target has no port"));
+    }
     results.dns = dns;
     results
 }

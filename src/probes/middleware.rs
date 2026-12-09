@@ -14,7 +14,7 @@ use tokio::{
 
 pub(super) const KINDS: &[&str] = &["redis", "postgres", "mysql", "grpc", "smtp", "imap", "mqtt"];
 
-fn port(kind: &str, options: &Value) -> u16 {
+pub(super) fn port(kind: &str, options: &Value) -> u16 {
     match (kind, enabled(options, "tls"), enabled(options, "starttls")) {
         ("redis", _, _) => 6379,
         ("postgres", _, _) => 5432,

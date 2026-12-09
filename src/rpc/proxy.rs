@@ -38,12 +38,12 @@ impl fmt::Debug for Proxy {
 
 impl Proxy {
     /// Proxy for `target`, or `None` when not configured or excluded. / 目标的代理；未配置或排除时为 `None`。
-    pub fn for_url(target: &Url) -> Option<Self> {
-        let host = target.host_str()?;
+    pub fn for_url(target: &Url) -> Result<Option<Self>> {
+        let host = target.host_str().context("proxy target has no host")?;
 
         if is_excluded(host) {
             debug!(host, "NO_PROXY matches; connecting directly");
-            return None;
+            return Ok(None);
         }
 
         let secure = matches!(target.scheme(), "wss" | "https");
@@ -65,19 +65,19 @@ impl Proxy {
                         proxy = %format!("{}:{}", proxy.host, proxy.port),
                         "using configured proxy"
                     );
-                    return Some(proxy);
+                    return Ok(Some(proxy));
                 }
                 // A `socks5://` value: reported, then treated as "no proxy"
                 // rather than as a connection failure.
                 // 报告 socks5 代理不受支持，并按无代理处理，而非视为连接失败。
                 Ok(None) => warn!(variable = name, "unsupported proxy scheme; ignoring"),
                 Err(e) => {
-                    warn!(variable = name, err = %e, "unparseable proxy; ignoring");
+                    return Err(e).with_context(|| format!("invalid proxy in {name}"));
                 }
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// Parse a proxy URL; `Ok(None)` for unsupported schemes. `https://` is refused because TLS-to-proxy would send credentials in the clear. / 解析代理 URL；不支持的 scheme 返回 `Ok(None)`。拒绝 `https://`，否则凭据会明文发送。
@@ -120,10 +120,12 @@ impl Proxy {
         // 到这里的协议只能是 HTTP，显式列出默认端口 80。
         let port = url.port_or_known_default().unwrap_or(80);
 
-        let authorization = if url.username().is_empty() {
+        let authorization = if url.username().is_empty() && url.password().is_none() {
             None
         } else {
-            let credentials = format!("{}:{}", url.username(), url.password().unwrap_or_default());
+            let username = decode_userinfo(url.username()).context("invalid proxy username encoding")?;
+            let password = decode_userinfo(url.password().unwrap_or_default()).context("invalid proxy password encoding")?;
+            let credentials = format!("{username}:{password}");
             Some(format!("Basic {}", base64(&credentials)))
         };
 
@@ -236,31 +238,65 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<u16> {
 
 /// `NO_PROXY` match: `*`, exact host, or domain suffix; port is ignored. / `NO_PROXY` 匹配：`*`、精确主机或域名后缀；忽略端口。
 fn is_excluded(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-
     for name in ["NO_PROXY", "no_proxy"] {
         let Ok(raw) = std::env::var(name) else {
             continue;
         };
 
         for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            if entry == "*" {
-                return true;
-            }
-
-            let entry = entry.split(':').next().unwrap_or(entry);
-            let entry = entry.trim_start_matches('.').to_ascii_lowercase();
-            if entry.is_empty() {
-                continue;
-            }
-
-            if host == entry || host.ends_with(&format!(".{entry}")) {
+            if exclusion_matches(host, entry) {
                 return true;
             }
         }
     }
 
     false
+}
+
+fn exclusion_matches(host: &str, entry: &str) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    if entry == "*" {
+        return true;
+    }
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    let entry_ip = entry.parse::<IpAddr>().ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|address| address.ip()))
+        .or_else(|| entry.strip_prefix('[')?.strip_suffix(']')?.parse::<IpAddr>().ok());
+    if let Some(ip) = entry_ip {
+        return host.parse::<IpAddr>().is_ok_and(|host| host == ip);
+    }
+    if entry.contains(['[', ']']) || entry.matches(':').count() > 1 {
+        return false;
+    }
+    let entry = match entry.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        Some(_) => return false,
+        None => entry,
+    };
+    let entry = entry.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = entry.parse::<IpAddr>() {
+        return host.parse::<IpAddr>().is_ok_and(|host| host == ip);
+    }
+    !entry.is_empty() && host.parse::<IpAddr>().is_err()
+        && (host == entry || host.ends_with(&format!(".{entry}")))
+}
+
+fn decode_userinfo(value: &str) -> Result<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(|b| (b as char).to_digit(16));
+            let low = bytes.next().and_then(|b| (b as char).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                bail!("invalid percent escape");
+            };
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).context("credentials are not UTF-8")
 }
 
 /// Minimal base64 for `Proxy-Authorization`. / `Proxy-Authorization` 用的最小 base64。
@@ -364,6 +400,34 @@ mod tests {
     }
 
     #[test]
+    fn proxy_credentials_decode_each_component_and_keep_literal_plus() {
+        let proxy = Proxy::parse("http://u%40ser:p%3Ass%25+word@proxy.example:3128").unwrap().unwrap();
+        assert_eq!(proxy.authorization, Some(format!("Basic {}", base64("u@ser:p:ss%+word"))));
+        let proxy = Proxy::parse("http://:%E5%AF%86%E7%A0%81@proxy.example").unwrap().unwrap();
+        assert_eq!(proxy.authorization, Some(format!("Basic {}", base64(":密码"))));
+        for raw in ["http://u%:p@proxy.example", "http://u:p%2@proxy.example", "http://u:p%GG@proxy.example", "http://u:%FF@proxy.example"] {
+            assert!(Proxy::parse(raw).unwrap_err().to_string().contains("encoding"));
+        }
+    }
+
+    #[test]
+    fn no_proxy_compares_ipv6_addresses_without_splitting_them() {
+        for entry in ["::1", "[::1]", "[::1]:8080", "0:0:0:0:0:0:0:1"] {
+            assert!(exclusion_matches("[::1]", entry), "{entry}");
+            assert!(exclusion_matches("0:0:0:0:0:0:0:1", entry), "{entry}");
+            assert!(!exclusion_matches("::2", entry), "{entry}");
+            assert!(!exclusion_matches("example.com", entry), "{entry}");
+        }
+        assert!(exclusion_matches("2001:db8::1", "[2001:0db8::1]:443"));
+        assert!(!exclusion_matches("2001:db8::2", "2001:db8::1"));
+        assert!(!exclusion_matches("::1", "[::1]:invalid"));
+        assert!(!exclusion_matches("::1", "[::1"));
+        assert!(exclusion_matches("127.0.0.1", "127.0.0.1:80"));
+        assert!(exclusion_matches("api.example.com.", ".EXAMPLE.COM:80"));
+        assert!(!exclusion_matches("notexample.com", "example.com"));
+    }
+
+    #[test]
     fn rejects_a_socks_proxy_by_reporting_it_unsupported() {
         // `None`, not an error: the caller logs and connects directly.
         // 返回 None 而非错误；调用方记录后直接连接。
@@ -435,24 +499,24 @@ mod tests {
         std::env::set_var("HTTPS_PROXY", "http://secure-proxy:3128");
         std::env::set_var("HTTP_PROXY", "http://plain-proxy:3128");
 
-        let wss = Proxy::for_url(&url("wss://example.com/api/agent/ws")).unwrap();
+        let wss = Proxy::for_url(&url("wss://example.com/api/agent/ws")).unwrap().unwrap();
         assert_eq!(wss.host, "secure-proxy");
 
-        let https = Proxy::for_url(&url("https://example.com/api/agent/push/token")).unwrap();
+        let https = Proxy::for_url(&url("https://example.com/api/agent/push/token")).unwrap().unwrap();
         assert_eq!(https.host, "secure-proxy");
 
-        let ws = Proxy::for_url(&url("ws://example.com/api/agent/ws")).unwrap();
+        let ws = Proxy::for_url(&url("ws://example.com/api/agent/ws")).unwrap().unwrap();
         assert_eq!(ws.host, "plain-proxy");
 
-        let http = Proxy::for_url(&url("http://example.com/api/agent/push/token")).unwrap();
+        let http = Proxy::for_url(&url("http://example.com/api/agent/push/token")).unwrap().unwrap();
         assert_eq!(http.host, "plain-proxy");
 
         // And NO_PROXY wins over both.
         // NO_PROXY 优先于上述两者。
         std::env::set_var("NO_PROXY", "example.com");
-        assert!(Proxy::for_url(&url("wss://example.com/x")).is_none());
-        assert!(Proxy::for_url(&url("https://example.com/x")).is_none());
-        assert!(Proxy::for_url(&url("ws://example.com/x")).is_none());
-        assert!(Proxy::for_url(&url("http://example.com/x")).is_none());
+        assert!(Proxy::for_url(&url("wss://example.com/x")).unwrap().is_none());
+        assert!(Proxy::for_url(&url("https://example.com/x")).unwrap().is_none());
+        assert!(Proxy::for_url(&url("ws://example.com/x")).unwrap().is_none());
+        assert!(Proxy::for_url(&url("http://example.com/x")).unwrap().is_none());
     }
 }

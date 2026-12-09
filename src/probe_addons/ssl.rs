@@ -129,7 +129,7 @@ async fn check_endpoint(
     let socket = match if direct {
         None
     } else {
-        Proxy::for_url(&target)
+        Proxy::for_url(&target)?
     } {
         Some(proxy) => proxy.connect_tunnel(&target).await?,
         None => TcpStream::connect((request.host.as_str(), request.port)).await?,

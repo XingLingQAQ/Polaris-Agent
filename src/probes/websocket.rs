@@ -34,7 +34,7 @@ pub(super) async fn check_with_config(
         ..Default::default()
     };
     let url = url::Url::parse(&job.target)?;
-    let socket = match crate::rpc::proxy::Proxy::for_url(&url) {
+    let socket = match crate::rpc::proxy::Proxy::for_url(&url)? {
         Some(proxy) => proxy.connect_tunnel(&url).await?,
         None => {
             tokio::net::TcpStream::connect((

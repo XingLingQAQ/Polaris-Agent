@@ -4,7 +4,7 @@ use tokio::net::TcpStream;
 
 const FALLBACK_DELAY: Duration = Duration::from_millis(250);
 
-pub(super) async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     let addresses = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await?;
     race_connections(interleave(addresses.collect()), |address| {
         TcpStream::connect(address)
@@ -126,6 +126,34 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn success_and_deadline_drop_other_connection_attempts() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
+        for succeed in [true, false] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let dial = |address: SocketAddr| {
+                active.fetch_add(1, Ordering::SeqCst);
+                let guard = Active(active.clone());
+                async move {
+                    let _guard = guard;
+                    if !succeed || address.is_ipv6() {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(address)
+                }
+            };
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(1), race_connections(addresses(), dial)).await;
+            assert_eq!(result.is_ok(), succeed);
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(start.elapsed(), if succeed { FALLBACK_DELAY } else { Duration::from_secs(1) });
+        }
     }
 
     #[tokio::test]

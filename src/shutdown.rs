@@ -19,45 +19,55 @@
 //! 因此该平台的 `wait()` 一直等待，循环只会在进程被终止时结束，与平台行为一致。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
-
 use tokio::sync::Notify;
 
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-static NOTIFY: OnceLock<Notify> = OnceLock::new();
-
-fn notify() -> &'static Notify {
-    NOTIFY.get_or_init(Notify::new)
+struct Shutdown {
+    requested: AtomicBool,
+    notify: Notify,
 }
+
+impl Shutdown {
+    const fn new() -> Self {
+        Self { requested: AtomicBool::new(false), notify: Notify::const_new() }
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        let notified = self.notify.notified();
+        if !self.requested() {
+            notified.await;
+        }
+    }
+
+    fn trigger(&self) {
+        if !self.requested.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+static SHUTDOWN: Shutdown = Shutdown::new();
 
 /// Has a shutdown been asked for?
 /// 是否已请求停止？
 pub fn requested() -> bool {
-    REQUESTED.load(Ordering::Relaxed)
+    SHUTDOWN.requested()
 }
 
 /// Resolve when a shutdown is requested. Safe to call repeatedly; every caller
 /// wakes on the same signal.
 /// 请求停止时返回；可重复调用，所有调用者都会被同一信号唤醒。
 pub async fn wait() {
-    // Subscribe before checking the flag so a concurrent signal cannot be missed.
-    // 先订阅再检查标志，避免漏掉并发到达的停止信号。
-    let notified = notify().notified();
-    if requested() {
-        return;
-    }
-    notified.await;
+    SHUTDOWN.wait().await;
 }
 
 /// Flag a shutdown and wake everyone waiting. Called from the signal handler.
 /// 标记停止并唤醒所有等待者；由信号处理器调用。
 fn trigger() {
-    // `swap` so a second signal does not wake waiters twice - harmless with
-    // `Notify`, but it keeps `requested()` honest about the first one.
-    // 使用 swap 避免第二个信号再次唤醒等待者；Notify 虽可容忍重复，但 requested() 应准确反映首次请求。
-    if !REQUESTED.swap(true, Ordering::SeqCst) {
-        notify().notify_waiters();
-    }
+    SHUTDOWN.trigger();
 }
 
 /// Install the handlers. Call once, early.
@@ -112,18 +122,32 @@ mod tests {
 
     #[test]
     fn starts_unrequested() {
-        // Not asserting on the shared flag's value: these tests run in one
-        // process and could race. Just that the accessor exists and answers.
-        // 测试共享进程且可能竞争，不断言共享标志的值，只检查访问器能返回。
-        let _ = requested();
+        assert!(!Shutdown::new().requested());
+    }
+
+    #[tokio::test]
+    async fn private_shutdown_wakes_all_waiters_without_affecting_other_instances() {
+        let shutdown = Shutdown::new();
+        let other = Shutdown::new();
+        let first = shutdown.wait();
+        let second = shutdown.wait();
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        shutdown.trigger();
+        shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            tokio::join!(first, second);
+        }).await.unwrap();
+        assert!(shutdown.requested());
+        assert!(!other.requested());
     }
 
     #[tokio::test]
     async fn wait_returns_when_already_requested() {
-        trigger();
-        // Would hang the suite if `wait` parked on a signal that already came.
-        // 若 wait 漏掉已到达的信号，测试套件会挂起。
-        tokio::time::timeout(std::time::Duration::from_millis(100), wait())
+        let shutdown = Shutdown::new();
+        shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_millis(100), shutdown.wait())
             .await
             .expect("wait() should return immediately once shutdown is requested");
     }

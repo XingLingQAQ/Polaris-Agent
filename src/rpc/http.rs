@@ -63,7 +63,7 @@ impl HttpTransport {
 
     pub fn new(cfg: &Config) -> Result<Self> {
         let endpoints = endpoint::derive(cfg)?;
-        let proxy = Proxy::for_url(&endpoints.http_push)
+        let proxy = Proxy::for_url(&endpoints.http_push)?
             .map(|proxy| proxy.to_reqwest_proxy())
             .transpose()?;
         let mut client = reqwest::Client::builder()
