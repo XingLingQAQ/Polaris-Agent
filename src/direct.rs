@@ -15,6 +15,7 @@ use tokio::{
 use crate::{commands::Signal, config::Config, retry::Retry, rpc::RpcRequest};
 
 pub const MAX_SAMPLES: usize = 64;
+pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024 - 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,12 +27,27 @@ pub enum LatencyProtocol {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct DirectLatencyTarget {
     pub id: String,
+    #[serde(deserialize_with = "deserialize_target_version")]
+    pub target_version: String,
     pub protocol: LatencyProtocol,
     pub host: String,
     pub port: Option<u16>,
     pub target: String,
     pub interval_seconds: u64,
     pub timeout_ms: u64,
+}
+
+fn deserialize_target_version<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    if version.len() != 16 || !version.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(serde::de::Error::custom(
+            "target_version must be 16 lowercase hexadecimal characters",
+        ));
+    }
+    Ok(version)
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -56,6 +72,7 @@ pub struct DirectMonitorProbeTarget {
 #[derive(Clone, Debug, Serialize)]
 pub struct DirectLatencySample {
     pub target_id: String,
+    pub target_version: String,
     pub observed_at: u64,
     pub success: bool,
     pub latency_ms: Option<f64>,
@@ -63,7 +80,12 @@ pub struct DirectLatencySample {
 }
 
 impl DirectLatencySample {
-    pub(crate) fn measured(target_id: String, observed_at: u64, result: Result<f64>) -> Self {
+    pub(crate) fn measured(
+        target_id: String,
+        target_version: String,
+        observed_at: u64,
+        result: Result<f64>,
+    ) -> Self {
         let result = result.and_then(|latency| {
             ensure!(
                 latency.is_finite() && latency >= 0.0,
@@ -74,6 +96,7 @@ impl DirectLatencySample {
         match result {
             Ok(latency) => Self {
                 target_id,
+                target_version,
                 observed_at,
                 success: true,
                 latency_ms: Some(latency),
@@ -83,6 +106,7 @@ impl DirectLatencySample {
                 let message: String = error.to_string().chars().take(512).collect();
                 Self {
                     target_id,
+                    target_version,
                     observed_at,
                     success: false,
                     latency_ms: None,
@@ -148,6 +172,9 @@ pub(crate) struct Targets {
     monitor_supported: bool,
     latency_epoch: u64,
     monitor_epoch: u64,
+    latency_generations: HashMap<String, u64>,
+    monitor_generations: HashMap<String, u64>,
+    pub(crate) execution_epoch: u64,
 }
 
 impl Targets {
@@ -172,15 +199,34 @@ impl Targets {
                 );
             }
         }
+        let mut changed = self.latency_supported != update.latency_targets_version.is_some()
+            || self.monitor_supported != update.monitor_targets_version.is_some();
+        if self.latency_supported && update.latency_targets_version.is_none() {
+            self.latency_epoch += 1;
+            self.latency.clear();
+            self.latency_generations.clear();
+            self.latency_targets_version = None;
+        }
+        if self.monitor_supported && update.monitor_targets_version.is_none() {
+            self.monitor_epoch += 1;
+            self.monitors.clear();
+            self.monitor_generations.clear();
+            self.monitor_targets_version = None;
+        }
         self.latency_supported = update.latency_targets_version.is_some();
         self.monitor_supported = update.monitor_targets_version.is_some();
-        let mut changed = false;
         if update.latency_targets_unchanged != Some(true) {
             if let Some(targets) = update.latency_targets {
                 changed |= self.latency != targets
                     || self.latency_targets_version != update.latency_targets_version;
-                if self.latency != targets {
+                if self.latency != targets || self.latency_targets_version != update.latency_targets_version {
                     self.latency_epoch += 1;
+                }
+                self.latency_generations.retain(|id, _| targets.iter().any(|t| &t.id == id));
+                for target in &targets {
+                    if !self.latency.contains(target) {
+                        self.latency_generations.insert(target.id.clone(), self.latency_epoch);
+                    }
                 }
                 self.latency = targets;
                 self.latency_targets_version = update.latency_targets_version;
@@ -190,8 +236,14 @@ impl Targets {
             if let Some(targets) = update.monitor_targets {
                 changed |= self.monitors != targets
                     || self.monitor_targets_version != update.monitor_targets_version;
-                if self.monitors != targets {
+                if self.monitors != targets || self.monitor_targets_version != update.monitor_targets_version {
                     self.monitor_epoch += 1;
+                }
+                self.monitor_generations.retain(|id, _| targets.iter().any(|t| &t.monitor_id == id));
+                for target in &targets {
+                    if !self.monitors.contains(target) {
+                        self.monitor_generations.insert(target.monitor_id.clone(), self.monitor_epoch);
+                    }
                 }
                 self.monitors = targets;
                 self.monitor_targets_version = update.monitor_targets_version;
@@ -201,11 +253,7 @@ impl Targets {
     }
 
     pub fn poll_jobs(&self, cfg: &Config) -> bool {
-        if !cfg.allow_probes {
-            return false;
-        }
-        // Commands still arrive through /jobs; no separate command-pull endpoint.
-        !(self.latency_supported || self.monitor_supported) || cfg.allow_commands
+        cfg.allow_commands || (cfg.allow_probes && !self.direct_supported())
     }
 
     pub fn direct_supported(&self) -> bool {
@@ -217,6 +265,19 @@ impl Targets {
             Kind::Latency => self.latency_epoch,
             Kind::Monitor => self.monitor_epoch,
         }
+    }
+
+    fn generation(&self, kind: Kind, id: &str) -> Option<u64> {
+        match kind {
+            Kind::Latency => self.latency_generations.get(id),
+            Kind::Monitor => self.monitor_generations.get(id),
+        }.copied()
+    }
+
+    fn sample_current(&self, sample: &PendingSample) -> bool {
+        self.supports(sample.kind)
+            && sample.expires_at >= now()
+            && self.generation(sample.kind, sample.id()) == Some(sample.epoch)
     }
 
     fn supports(&self, kind: Kind) -> bool {
@@ -238,12 +299,28 @@ impl Shared {
         self.targets.lock().unwrap().clone()
     }
 
-    pub fn invalidate_monitors(&self) {
+    pub fn invalidate_latency(&self, expected_epoch: u64) -> bool {
         let mut targets = self.targets.lock().unwrap();
+        if targets.latency_epoch != expected_epoch {
+            return false;
+        }
+        targets.latency_targets_version = None;
+        targets.latency.clear();
+        targets.latency_generations.clear();
+        targets.latency_epoch += 1;
+        self.resync.notify_one();
+        true
+    }
+
+    pub fn invalidate_monitors(&self, expected_epoch: u64) -> bool {
+        let mut targets = self.targets.lock().unwrap();
+        if targets.monitor_epoch != expected_epoch { return false; }
         targets.monitor_targets_version = None;
         targets.monitors.clear();
+        targets.monitor_generations.clear();
         targets.monitor_epoch += 1;
         self.resync.notify_one();
+        true
     }
 }
 
@@ -280,7 +357,9 @@ impl Batch {
             (1..=MAX_SAMPLES).contains(&samples.len()),
             "direct batch must contain 1..=64 samples"
         );
-        Ok(Self { kind, samples })
+        let batch = Self { kind, samples };
+        ensure!(serde_json::to_vec(&batch.frame())?.len() <= MAX_BATCH_BYTES, "direct batch exceeds byte limit");
+        Ok(batch)
     }
     pub fn params(&self) -> Value {
         json!({"samples": self.samples})
@@ -294,10 +373,17 @@ impl Batch {
 #[error("monitor_target_stale")]
 pub struct MonitorTargetStale;
 
+#[derive(Debug, thiserror::Error)]
+#[error("latency_target_stale")]
+pub struct LatencyTargetStale;
+
 pub fn stale_http(kind: Kind, status: u16, body: &[u8]) -> bool {
-    kind == Kind::Monitor
-        && status == 409
-        && serde_json::from_slice::<Value>(body).is_ok_and(|v| v["error"] == "monitor_target_stale")
+    let code = match kind {
+        Kind::Latency => "latency_target_stale",
+        Kind::Monitor => "monitor_target_stale",
+    };
+    status == 409
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| v["error"] == code)
 }
 
 pub fn validate_ack(value: &Value, count: usize) -> Result<()> {
@@ -318,8 +404,7 @@ pub fn validate_ack(value: &Value, count: usize) -> Result<()> {
 
 pub struct Report {
     batch: Batch,
-    epoch: u64,
-    expires_at: u64,
+    samples: Vec<PendingSample>,
     shared: Shared,
     receipt: oneshot::Sender<Result<()>>,
 }
@@ -328,9 +413,7 @@ impl Report {
     pub fn batch(&self, allow_probes: bool) -> Option<&Batch> {
         let targets = self.shared.snapshot();
         (allow_probes
-            && now() <= self.expires_at
-            && targets.supports(self.batch.kind)
-            && targets.epoch(self.batch.kind) == self.epoch)
+            && self.samples.iter().all(|sample| targets.sample_current(sample)))
             .then_some(&self.batch)
     }
     pub fn complete(self, result: Result<()>) {
@@ -346,10 +429,17 @@ struct PendingSample {
     expires_at: u64,
 }
 
+impl PendingSample {
+    fn id(&self) -> &str {
+        let field = if self.kind == Kind::Latency { "target_id" } else { "monitor_id" };
+        self.value[field].as_str().unwrap_or("")
+    }
+}
+
 #[derive(Default)]
 struct Schedule {
-    latency: HashMap<String, (DirectLatencyTarget, u64)>,
-    monitors: HashMap<String, (DirectMonitorProbeTarget, u64)>,
+    latency: HashMap<String, (DirectLatencyTarget, u64, u64)>,
+    monitors: HashMap<String, (DirectMonitorProbeTarget, u64, u64)>,
 }
 
 pub fn monitor_slot(now: u64, interval: u64) -> u64 {
@@ -373,13 +463,13 @@ impl Schedule {
             if running.contains(&format!("latency:{}", target.id)) {
                 continue;
             }
-            if self.latency.get(&target.id).is_some_and(|(old, at)| {
-                old == target && now < at.saturating_add(target.interval_seconds)
+            if self.latency.get(&target.id).is_some_and(|(old, at, generation)| {
+                old == target && Some(*generation) == targets.generation(Kind::Latency, &target.id) && now < at.saturating_add(target.interval_seconds)
             }) {
                 continue;
             }
-            let last = self.latency.get(&target.id).map_or(0, |(_, at)| *at);
-            due.push((last, Work::Latency(target.clone(), targets.latency_epoch)));
+            let last = self.latency.get(&target.id).map_or(0, |(_, at, _)| *at);
+            due.push((last, Work::Latency(target.clone(), targets.generation(Kind::Latency, &target.id).unwrap_or(0))));
         }
         for target in targets
             .monitors
@@ -393,7 +483,7 @@ impl Schedule {
             if self
                 .monitors
                 .get(&target.monitor_id)
-                .is_some_and(|(old, at)| old == target && *at >= slot)
+                .is_some_and(|(old, at, generation)| old == target && Some(*generation) == targets.generation(Kind::Monitor, &target.monitor_id) && *at >= slot)
             {
                 continue;
             }
@@ -404,23 +494,23 @@ impl Schedule {
             let last = self
                 .monitors
                 .get(&target.monitor_id)
-                .map_or(0, |(_, at)| *at);
+                .map_or(0, |(_, at, _)| *at);
             due.push((
                 last,
-                Work::Monitor(target.clone(), slot, targets.monitor_epoch),
+                Work::Monitor(target.clone(), slot, targets.generation(Kind::Monitor, &target.monitor_id).unwrap_or(0)),
             ));
         }
         due.sort_by_key(|(last, _)| *last);
         let work: Vec<_> = due.into_iter().take(limit).map(|(_, work)| work).collect();
         for item in &work {
             match item {
-                Work::Latency(target, _) => {
+                Work::Latency(target, generation) => {
                     self.latency
-                        .insert(target.id.clone(), (target.clone(), now));
+                        .insert(target.id.clone(), (target.clone(), now, *generation));
                 }
-                Work::Monitor(target, slot, _) => {
+                Work::Monitor(target, slot, generation) => {
                     self.monitors
-                        .insert(target.monitor_id.clone(), (target.clone(), *slot));
+                        .insert(target.monitor_id.clone(), (target.clone(), *slot, *generation));
                 }
             }
         }
@@ -428,6 +518,7 @@ impl Schedule {
     }
 }
 
+#[derive(Clone)]
 enum Work {
     Latency(DirectLatencyTarget, u64),
     Monitor(DirectMonitorProbeTarget, u64, u64),
@@ -440,6 +531,13 @@ impl Work {
             Self::Monitor(t, ..) => format!("monitor:{}", t.monitor_id),
         }
     }
+    fn current(&self, targets: &Targets) -> bool {
+        match self {
+            Self::Latency(t, epoch) => targets.supports(Kind::Latency) && targets.generation(Kind::Latency, &t.id) == Some(*epoch),
+            Self::Monitor(t, _, epoch) => targets.supports(Kind::Monitor) && targets.generation(Kind::Monitor, &t.monitor_id) == Some(*epoch),
+        }
+    }
+
     async fn execute(self, client: &reqwest::Client) -> Result<PendingSample> {
         Ok(match self {
             Self::Latency(target, epoch) => {
@@ -491,20 +589,37 @@ async fn schedule(client: reqwest::Client, shared: Shared, tx: [mpsc::Sender<Pen
     let mut schedule = Schedule::default();
     let mut tasks = JoinSet::new();
     let mut running = HashSet::new();
+    let mut active = HashMap::<String, (Work, tokio::task::AbortHandle, u64)>::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                for work in schedule.due(&shared.snapshot(), now(), &running, 16 - tasks.len()) {
+                let targets = shared.snapshot();
+                active.retain(|key, (work, handle, epoch)| {
+                    if work.current(&targets) && *epoch == targets.execution_epoch { return true; }
+                    handle.abort();
+                    match work {
+                        Work::Latency(target, _) => { schedule.latency.remove(&target.id); }
+                        Work::Monitor(target, ..) => { schedule.monitors.remove(&target.monitor_id); }
+                    }
+                    running.remove(key);
+                    false
+                });
+                for work in schedule.due(&targets, now(), &running, 16usize.saturating_sub(tasks.len())) {
                     let client = client.clone();
                     let key = work.key();
                     running.insert(key.clone());
-                    tasks.spawn(async move { (key, work.execute(&client).await) });
+                    let executing = work.clone();
+                    let task_key = key.clone();
+                    let handle = tasks.spawn(async move { (task_key, executing.execute(&client).await) });
+                    active.insert(key, (work, handle, targets.execution_epoch));
                 }
             }
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+            Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 match result {
-                    Ok((key, result)) => {
+                    Ok((id, (key, result))) => {
+                        if active.get(&key).is_none_or(|(_, handle, _)| handle.id() != id) { continue; }
                         running.remove(&key);
+                        active.remove(&key);
                         match result {
                             Ok(sample) => {
                                 let index = usize::from(sample.kind == Kind::Monitor);
@@ -513,11 +628,13 @@ async fn schedule(client: reqwest::Client, shared: Shared, tx: [mpsc::Sender<Pen
                             Err(error) => tracing::warn!(%error, "direct probe execution failed"),
                         }
                     }
+                    Err(error) if error.is_cancelled() => {},
                     Err(error) => {
                         tracing::error!(%error, "direct probe task failed");
                         tasks.abort_all();
                         while tasks.join_next().await.is_some() {}
                         running.clear();
+                        active.clear();
                     }
                 }
             }
@@ -544,16 +661,14 @@ async fn upload(
                 .filter(|sample| sample.kind == kind)
                 .cloned()
                 .collect();
-            for chunk in samples.chunks(MAX_SAMPLES) {
+            for chunk in sample_chunks(samples) {
                 let mut retry = Retry::new(Duration::from_secs(5), Duration::from_secs(60));
                 loop {
                     let current = shared.snapshot();
                     let live: Vec<_> = chunk
                         .iter()
                         .filter(|sample| {
-                            current.supports(kind)
-                                && sample.expires_at >= now()
-                                && sample.epoch == current.epoch(kind)
+                            current.sample_current(sample)
                         })
                         .collect();
                     if live.is_empty() {
@@ -564,8 +679,7 @@ async fn upload(
                     let (receipt, completion) = oneshot::channel();
                     let report = Report {
                         batch,
-                        epoch: current.epoch(kind),
-                        expires_at: live.iter().map(|s| s.expires_at).min().unwrap(),
+                        samples: live.iter().map(|s| (*s).clone()).collect(),
                         shared: shared.clone(),
                         receipt,
                     };
@@ -578,7 +692,11 @@ async fn upload(
                     match result {
                         Ok(()) => break,
                         Err(error) if error.is::<MonitorTargetStale>() => {
-                            shared.invalidate_monitors();
+                            shared.invalidate_monitors(current.epoch(kind));
+                            break;
+                        }
+                        Err(error) if error.is::<LatencyTargetStale>() => {
+                            shared.invalidate_latency(current.epoch(kind));
                             break;
                         }
                         Err(error) => {
@@ -589,6 +707,27 @@ async fn upload(
             }
         }
     }
+}
+
+fn sample_chunks(samples: Vec<PendingSample>) -> Vec<Vec<PendingSample>> {
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut bytes = 1024; // reserve the RPC envelope and assigned ID
+    for sample in samples {
+        let size = serde_json::to_vec(&sample.value).expect("JSON value").len() + 1;
+        if size + 1024 > MAX_BATCH_BYTES {
+            tracing::warn!(target = sample.id(), size, "direct sample exceeds byte limit; discarded");
+            continue;
+        }
+        if chunk.len() == MAX_SAMPLES || bytes + size > MAX_BATCH_BYTES {
+            chunks.push(std::mem::take(&mut chunk));
+            bytes = 1024;
+        }
+        bytes += size;
+        chunk.push(sample);
+    }
+    if !chunk.is_empty() { chunks.push(chunk); }
+    chunks
 }
 
 #[cfg(test)]

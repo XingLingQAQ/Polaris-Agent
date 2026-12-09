@@ -1,4 +1,4 @@
-mod config;
+pub(super) mod config;
 #[cfg(test)]
 mod tests;
 

@@ -70,6 +70,14 @@ pub fn execute(config: &Path, options: Options) -> Result<()> {
         return handoff(&installation, &plan);
     }
 
+    #[cfg(windows)]
+    {
+        let status = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(windows_stop_processes(&installation.executable))
+            .status().context("cannot stop installed Agent processes")?;
+        ensure!(status.success(), "installed Agent processes could not be stopped");
+    }
     apply(&plan)?;
     println!("Agent uninstalled.");
     Ok(())
@@ -615,26 +623,39 @@ fn user_unit_path(name: &str) -> Result<PathBuf> {
     Ok(base.join("systemd/user").join(format!("{name}.service")))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn windows_stop_processes(executable: &Path) -> String {
+    let binary = executable.to_string_lossy().replace('\'', "''");
+    format!(r#"$ErrorActionPreference = 'Stop'
+$binary = [IO.Path]::GetFullPath('{binary}')
+Get-Process | Where-Object {{ $_.Path -and [IO.Path]::GetFullPath($_.Path) -eq $binary }} | ForEach-Object {{
+  Stop-Process -InputObject $_ -Force -ErrorAction Stop
+  if (-not $_.WaitForExit(5000)) {{ throw "Agent process did not stop: $($_.Id)" }}
+}}
+"#)
+}
+
+#[cfg(any(windows, test))]
 fn windows_script(installation: &Installation, plan: &Plan, ready: &Path) -> Result<String> {
     let mut removals = String::new();
     for path in &plan.files {
         let literal = path.to_string_lossy().replace('\'', "''");
         removals.push_str(&format!(
-            "  Remove-Item -LiteralPath '{literal}' -Force -ErrorAction SilentlyContinue\n"
+            "  if (Test-Path -LiteralPath '{literal}') {{ Remove-Item -LiteralPath '{literal}' -Force -ErrorAction Stop }}\n"
         ));
     }
     for path in &plan.directories {
         let literal = path.to_string_lossy().replace('\'', "''");
         removals.push_str(&format!(
-            "  Remove-Item -LiteralPath '{literal}' -Force -ErrorAction SilentlyContinue\n"
+            "  if ((Test-Path -LiteralPath '{literal}') -and @(Get-ChildItem -LiteralPath '{literal}' -Force).Count -eq 0) {{ Remove-Item -LiteralPath '{literal}' -Force -ErrorAction Stop }}\n"
         ));
     }
     let task = installation.service_name.replace('\'', "''");
     let binary = installation.executable.to_string_lossy().replace('\'', "''");
     let ready = ready.to_string_lossy().replace('\'', "''");
+    let stop_processes = windows_stop_processes(&installation.executable);
     let body = format!(
-        r#"$ErrorActionPreference = 'Continue'
+        r#"$ErrorActionPreference = 'Stop'
 $binary = [IO.Path]::GetFullPath('{binary}')
 $task = '{task}'
 try {{
@@ -644,13 +665,15 @@ try {{
   Write-Error $_ -ErrorAction Continue
 }}
 [IO.File]::WriteAllText('{ready}', 'ready')
-if ($parent) {{ $parent.WaitForExit(120000) | Out-Null }}
-$deadline = [DateTime]::UtcNow.AddSeconds(30)
-while ((Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue).State -eq 'Running') {{
-  if ([DateTime]::UtcNow -ge $deadline) {{ break }}
-  Start-Sleep -Milliseconds 250
+if ($parent -and -not $parent.WaitForExit(120000)) {{ throw 'uninstall parent did not exit' }}
+$scheduled = Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
+if ($scheduled) {{
+  if ($scheduled.Actions.Execute -ne $binary) {{ throw 'scheduled task does not belong to the installed Agent' }}
+  Disable-ScheduledTask -TaskName $task -ErrorAction Stop | Out-Null
+  Stop-ScheduledTask -TaskName $task -ErrorAction Stop
+  Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction Stop
 }}
-Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+{stop_processes}
 {removals}Remove-Item -LiteralPath '{ready}' -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 "#,
@@ -863,7 +886,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_helper_waits_for_the_process_and_removes_the_task() {
         let root = temp_root("windows-helper");
@@ -874,7 +896,13 @@ mod tests {
         // The scheduled task cannot be deleted while it is still running.
         let wait = script.find("WaitForExit").unwrap();
         let delete = script.find("Unregister-ScheduledTask").unwrap();
-        assert!(wait < delete, "{script}");
+        let disable = script.find("Disable-ScheduledTask").unwrap();
+        let stop = script.find("Stop-ScheduledTask").unwrap();
+        let kill = script.find("Stop-Process").unwrap();
+        let remove = script.find("Remove-Item -LiteralPath").unwrap();
+        assert!(wait < disable && disable < stop && stop < delete && delete < kill && kill < remove, "{script}");
+        assert!(script.contains("GetFullPath($_.Path) -eq $binary"), "{script}");
+        assert!(script.contains("WaitForExit(5000)"), "{script}");
         assert!(script.contains("'ready'"), "{script}");
         fs::remove_dir_all(root).unwrap();
     }

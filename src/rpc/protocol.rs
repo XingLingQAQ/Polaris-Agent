@@ -14,7 +14,7 @@ pub fn build_basic_report(
     transport: &str,
     cfg: &crate::config::Config,
 ) -> Result<RpcRequest> {
-    let name = hostname();
+    let name = if cfg.collect_system_meta { hostname() } else { "polaris-agent".into() };
     let mut capabilities = vec![
         "probe_http",
         "probe_tcp",
@@ -291,6 +291,7 @@ mod tests {
                 cfg.collect_system_meta = false;
                 cfg.collect_public_ip = false;
                 let report = build_basic_report(&extras, "ws", &cfg).unwrap();
+                assert_eq!(report.params["name"], "polaris-agent");
                 for field in [
                     "os",
                     "arch",

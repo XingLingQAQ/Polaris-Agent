@@ -35,7 +35,7 @@ pub(crate) async fn execute_latency(
         Ok(outcome) => Err(anyhow::anyhow!(outcome.message)),
         Err(_) => Err(anyhow::anyhow!("probe timed out")),
     };
-    DirectLatencySample::measured(target.id, direct::now(), result)
+    DirectLatencySample::measured(target.id, target.target_version, direct::now(), result)
 }
 
 fn addon_host(target: &DirectMonitorProbeTarget) -> Result<(String, u16)> {

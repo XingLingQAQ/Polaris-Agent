@@ -1,6 +1,48 @@
 use super::*;
 use serde_json::json;
 
+#[tokio::test]
+async fn resolver_command_is_killed_on_timeout_and_cancellation() {
+    for cancel in [false, true] {
+        let path = std::env::temp_dir().join(format!("polaris-dns-child-{}-{cancel}.pid", std::process::id()));
+        #[cfg(windows)]
+        let command = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("[IO.File]::WriteAllText('{}', [string]$PID); Start-Sleep -Seconds 60", path.to_string_lossy().replace('\'', "''")));
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut command = tokio::process::Command::new("sh");
+            command.arg("-c").arg("printf '%s' $$ > \"$1\"; exec sleep 60").arg("dns-fixture").arg(&path);
+            command
+        };
+        let task = tokio::spawn(system_command_output(command, Duration::from_secs(5)));
+        let pid = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(&path).await {
+                    if let Ok(pid) = text.trim().parse::<u32>() { break pid; }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        if cancel {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(task.await.unwrap().unwrap_err().to_string().contains("timed out"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut system = sysinfo::System::new();
+            while system.refresh_process(sysinfo::Pid::from_u32(pid)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("DNS subprocess survived cancellation");
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+}
+
 fn answer(query: &[u8], kind: u16, data: &[u8]) -> Vec<u8> {
     let mut out = query.to_vec();
     out[2] = 0x81;

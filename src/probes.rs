@@ -4,6 +4,8 @@ pub(crate) use direct::{execute_latency, execute_monitor};
 mod http_chain;
 #[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod http_tests;
 mod middleware;
 mod transport;
 mod websocket;
@@ -160,13 +162,27 @@ struct Outcome {
 
 fn target_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(transport::PublicResolver))
         .user_agent(concat!("polaris-agent/", env!("CARGO_PKG_VERSION")))
 }
 
 /// 轮询探测任务和控制命令，并通过独立上传循环回传结果。
 /// Poll probe jobs and control commands; return results through a separate upload loop.
-pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
+pub async fn run(cfg: Config, signals: mpsc::Sender<Signal>) {
+    tokio::select! {
+        _ = run_control(cfg, signals) => {},
+        _ = crate::shutdown::wait() => {},
+    }
+}
+
+async fn run_control(cfg: Config, signals: mpsc::Sender<Signal>) {
+    let configuration = crate::runtime_config::SyncState::new(&cfg);
+    run_control_with_state(cfg, signals, configuration).await;
+}
+
+async fn run_control_with_state(mut cfg: Config, signals: mpsc::Sender<Signal>, mut configuration: crate::runtime_config::SyncState) {
     let (jobs_url, results_url, commands_url) = match job_urls(&cfg) {
         Ok(urls) => urls,
         Err(error) => {
@@ -196,18 +212,18 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
         }
     };
     let (result_tx, result_rx) = mpsc::channel(MAX_QUEUE);
-    tokio::spawn(upload_loop(control_client.clone(), results_url, result_rx));
+    let mut uploads = tokio::task::JoinSet::new();
+    uploads.spawn(upload_loop(control_client.clone(), results_url, result_rx));
     let (command_tx, command_rx) = mpsc::channel(MAX_QUEUE);
     // 命令回执独立上传；退出请求交由主循环处理。
     // Upload command receipts independently; the main loop handles exit requests.
-    tokio::spawn(upload_loop(
+    uploads.spawn(upload_loop(
         control_client.clone(),
         commands_url,
         command_rx,
     ));
     let mut polling = Retry::new(POLL_INTERVAL, Duration::from_secs(300));
     let mut config_retry = Retry::new(POLL_INTERVAL, Duration::from_secs(300));
-    let mut configuration = crate::runtime_config::SyncState::new(&cfg);
     let mut idle_backoff = IdleBackoff::default();
     let now = TokioInstant::now();
     let mut next_poll = now;
@@ -216,12 +232,17 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
     let shared = configuration.direct.clone();
     let direct_run = crate::direct::run(&direct_cfg, target_client.clone(), shared.clone(), signals.clone());
     let control = async {
+        let mut workers = tokio::task::JoinSet::new();
         loop {
             let next_poll_wake = next_poll.max(polling.deadline());
             let next_config_wake = config_schedule.next_config_sync.max(config_retry.deadline());
-            let wake = if shared.snapshot().poll_jobs(&cfg) { next_poll_wake.min(next_config_wake) } else { next_config_wake };
+            let wake = if workers.is_empty() && shared.snapshot().poll_jobs(&cfg) { next_poll_wake.min(next_config_wake) } else { next_config_wake };
             tokio::select! {
                 _ = tokio::time::sleep_until(wake) => {},
+                Some(result) = workers.join_next(), if !workers.is_empty() => {
+                    if let Err(error) = result { tracing::warn!(%error, "job worker failed"); }
+                    continue;
+                },
                 _ = shared.resync.notified() => {
                     config_schedule.next_config_sync = TokioInstant::now();
                     config_retry.success("stale monitor configuration");
@@ -239,6 +260,7 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
                         let now = TokioInstant::now();
                         config_schedule.success(now, changed);
                         if changed {
+                            workers.shutdown().await;
                             next_poll = next_poll.min(now + idle_backoff.next_interval(true));
                         }
                     }
@@ -248,7 +270,7 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
                     }
                 }
             }
-            if !shared.snapshot().poll_jobs(&cfg) || TokioInstant::now() < next_poll || !polling.ready() {
+            if !workers.is_empty() || !shared.snapshot().poll_jobs(&cfg) || TokioInstant::now() < next_poll || !polling.ready() {
                 continue;
             }
             let fetched = async {
@@ -263,7 +285,7 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
                 }
                 let bytes = read_limited(response, MAX_BODY).await?;
                 let mut valid = decode_jobs(&bytes)?;
-                if shared.snapshot().direct_supported() { valid.clear(); }
+                if !cfg.allow_probes || shared.snapshot().direct_supported() { valid.clear(); }
                 Ok::<_, anyhow::Error>((bytes, valid))
             };
             let fetched = tokio::select! {
@@ -284,24 +306,27 @@ pub async fn run(mut cfg: Config, signals: mpsc::Sender<Signal>) {
                     continue;
                 }
             };
-            // Worth stopping the jobs for: the batch belongs to the machine this
-            // command is about to restart or replace.
-            // 命令即将重启或替换本机，停止同批探测任务。
-            let (command_count, superseded) = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
+            let command_count = if cfg.allow_commands { commands::decode_commands(&bytes).len() } else { 0 };
             let active = !valid.is_empty() || command_count > 0 || config_changed;
             next_poll = TokioInstant::now() + if shared.snapshot().direct_supported() && command_count == 0 {
                 MAX_IDLE_POLL_INTERVAL
             } else { idle_backoff.next_interval(active) };
-            if superseded {
-                continue;
-            }
-            let mut completed = stream::iter(valid)
-                .map(|job| {
-                    let client = target_client.clone();
-                    async move { execute(&client, job).await }
-                })
-                .buffer_unordered(MAX_JOBS);
-            let _ = forward_completed(&mut completed, &result_tx).await;
+            let command_tx = command_tx.clone();
+            let signals = signals.clone();
+            let cfg = cfg.clone();
+            let target_client = target_client.clone();
+            let result_tx = result_tx.clone();
+            workers.spawn(async move {
+                let (_, superseded) = handle_commands(&bytes, &command_tx, &signals, &cfg).await;
+                if superseded { return; }
+                let mut completed = stream::iter(valid)
+                    .map(|job| {
+                        let client = target_client.clone();
+                        async move { execute(&client, job).await }
+                    })
+                    .buffer_unordered(MAX_JOBS);
+                forward_completed(&mut completed, &result_tx).await;
+            });
         }
     };
     tokio::join!(control, direct_run);
@@ -347,14 +372,9 @@ async fn run_command(
             (refuse(command), false)
         }
         Action::Restart => {
-            let config = cfg.clone();
-            match tokio::task::spawn_blocking(move || crate::restart::prepare(&config)).await {
-                Ok(Ok(())) => (ack(command, "restart handoff prepared"), true),
-                Ok(Err(error)) => (fail(command, format!("restart failed: {error:#}")), false),
-                Err(error) => (
-                    fail(command, format!("restart worker failed: {error}")),
-                    false,
-                ),
+            match crate::restart::prepare(cfg).await {
+                Ok(()) => (ack(command, "restart handoff prepared"), true),
+                Err(error) => (fail(command, format!("restart failed: {error:#}")), false),
             }
         }
         Action::Upgrade => run_update(command, cfg).await,
@@ -384,47 +404,44 @@ async fn run_update(command: &Command, cfg: &Config) -> (CommandResultBody, bool
     let update_config = cfg.clone();
     // 同步下载放到阻塞线程池，避免占用异步执行线程。
     // Move synchronous downloads to the blocking pool to avoid occupying an async worker.
-    let outcome =
-        tokio::task::spawn_blocking(move || crate::updater::update_running(&update_config)).await;
+    let outcome = crate::updater::update_running(update_config).await;
     match outcome {
         // Applied has already replaced the binary, so continuing would run the
         // old image from memory against a new file on disk.
         // 更新已替换磁盘上的程序；继续运行会使内存中的旧程序与新文件不一致。
-        Ok(Ok(UpdateResult::Applied)) => (
+        Ok(UpdateResult::Applied) => (
             ack(command, "update applied; restarting into the new binary"),
             true,
         ),
-        Ok(Ok(UpdateResult::AlreadyCurrent)) => {
+        Ok(UpdateResult::AlreadyCurrent) => {
             (ack(command, "already running the newest release"), false)
         }
-        Ok(Ok(UpdateResult::RestartPending)) => (
+        Ok(UpdateResult::RestartPending) => (
             ack(
                 command,
                 "verified update ready; the update helper will restart this Agent",
             ),
             true,
         ),
-        Ok(Ok(UpdateResult::Staged)) => (
+        Ok(UpdateResult::Staged) => (
             ack(
                 command,
                 "release staged; it needs a manual replacement of the binary",
             ),
             false,
         ),
-        Ok(Err(err)) => (fail(command, format!("update failed: {err}")), false),
-        Err(err) => (fail(command, format!("update worker failed: {err}")), false),
+        Err(err) => (fail(command, format!("update failed: {err}")), false),
     }
 }
 
 async fn run_check(command: &Command) -> CommandResultBody {
-    let outcome = tokio::task::spawn_blocking(crate::updater::check).await;
+    let outcome = crate::updater::check_async().await;
     match outcome {
-        Ok(Ok(check)) if check.available => ack(
+        Ok(check) if check.available => ack(
             command,
             &format!("update available: {} -> {}", check.current, check.latest),
         ),
-        Ok(Ok(check)) => ack(command, &format!("up to date ({})", check.current)),
-        Ok(Err(err)) => fail(command, format!("check failed: {err}")),
+        Ok(check) => ack(command, &format!("up to date ({})", check.current)),
         Err(err) => fail(command, format!("check failed: {err}")),
     }
 }
@@ -899,11 +916,53 @@ async fn run_http(client: &reqwest::Client, job: &Probe) -> Result<reqwest::Resp
             request = request.body(body.to_owned());
         }
     }
-    request
-        .timeout(Duration::from_millis(job.timeout_ms))
-        .send()
-        .await
-        .context("HTTP target request failed")
+    let mut request = request.build()?;
+    let deadline = TokioInstant::now() + Duration::from_millis(job.timeout_ms);
+    tokio::time::timeout_at(deadline, async {
+        for hop in 0..=5 {
+            let url = http_chain::config::chain_url(request.url().as_str())?;
+            http_chain::config::public_url(&url)?;
+            *request.timeout_mut() = Some(deadline.saturating_duration_since(TokioInstant::now()));
+            let response = client.execute(request.try_clone().context("HTTP body cannot be replayed")?)
+                .await.map_err(reqwest::Error::without_url)?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else { return Ok(response); };
+            anyhow::ensure!(hop < 5, "too many HTTP redirects");
+            let next = url.join(location.to_str()?)?;
+            redirect_request(&mut request, next, response.status().as_u16())?;
+        }
+        unreachable!()
+    }).await.context("HTTP probe timed out")?
+}
+
+fn redirect_request(request: &mut reqwest::Request, next: Url, status: u16) -> Result<()> {
+    http_chain::config::chain_url(next.as_str())?;
+    http_chain::config::public_url(&next)?;
+    anyhow::ensure!(request.url().scheme() != "https" || next.scheme() != "http", "HTTPS downgrade blocked");
+    let cross_origin = request.url().origin() != next.origin();
+    if cross_origin {
+        request.headers_mut().clear();
+    }
+    if cross_origin || (status == 303 && request.method() != reqwest::Method::HEAD)
+        || (matches!(status, 301 | 302) && request.method() == reqwest::Method::POST)
+    {
+        *request.body_mut() = None;
+        if request.method() != reqwest::Method::HEAD { *request.method_mut() = reqwest::Method::GET; }
+        for name in [reqwest::header::CONTENT_LENGTH, reqwest::header::CONTENT_TYPE, reqwest::header::TRANSFER_ENCODING] {
+            request.headers_mut().remove(name);
+        }
+    }
+    *request.url_mut() = next;
+    Ok(())
+}
+
+#[cfg(test)]
+fn fixture_http_client() -> reqwest::Client {
+    target_client_builder()
+        .resolve("fixture.example.com", "127.0.0.1:0".parse().unwrap())
+        .build().unwrap()
 }
 
 async fn run_tcp(job: &Probe) -> Outcome {
@@ -1133,6 +1192,87 @@ fn down(message: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commands_are_polled_and_executed_when_probes_are_disabled() {
+        use crate::direct::tests::{read_request, respond};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::test_config();
+        cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.allow_probes = false;
+        cfg.allow_commands = true;
+        let (signals, mut received) = mpsc::channel(4);
+        let runner = tokio::spawn(run_control(cfg, signals));
+        let server = tokio::spawn(async move {
+            let mut acknowledged = false;
+            while !acknowledged {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (path, body) = read_request(&mut socket).await;
+                let response = if path.contains("/config/") {
+                    serde_json::json!({"runtime_config":null})
+                } else if path.contains("/jobs/") {
+                    serde_json::json!({"jobs":[], "commands":[{"id":"command","action":"re_report","lease_token":"lease"}]})
+                } else {
+                    assert!(path.contains("/commands/") && path.contains("/result"), "{path}");
+                    assert!(body.to_string().contains("command"));
+                    acknowledged = true;
+                    serde_json::json!({"ok":true})
+                };
+                respond(&mut socket, 200, response).await;
+            }
+        });
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap(), Some(Signal::ReReport)));
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        runner.abort();
+        assert!(runner.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn legacy_long_probe_is_cancelled_on_config_change_and_task_shutdown() {
+        use crate::direct::tests::{read_request, respond};
+        for reconfigure in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = crate::config::test_config();
+            cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+            cfg.allow_commands = false;
+            let state = crate::runtime_config::SyncState::new(&cfg);
+            let shared = state.direct.clone();
+            let address = target.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let mut configs = 0;
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (path, _) = read_request(&mut socket).await;
+                    if path.contains("/config/") {
+                        configs += 1;
+                        let response = if configs == 1 { serde_json::json!({"runtime_config":null}) }
+                            else { serde_json::json!({"runtime_config":null,"monitor_targets_version":"changed","monitor_targets":[]}) };
+                        respond(&mut socket, 200, response).await;
+                    } else {
+                        assert!(path.contains("/jobs/"), "{path}");
+                        respond(&mut socket, 200, serde_json::json!({"jobs":[{
+                            "addons":{}, "run_id":"run", "monitor_id":"monitor", "target":address,
+                            "type":"tcp", "method":"GET", "options":{"expect":"never"},
+                            "expected_status":"200-299", "keyword":null,"timeout_ms":3600000,
+                            "lease_expires_at":u64::MAX,"lease_token":"lease"
+                        }]})).await;
+                    }
+                }
+            });
+            let (signals, _received) = mpsc::channel(4);
+            let runner = tokio::spawn(run_control_with_state(cfg, signals, state));
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), target.accept()).await.unwrap().unwrap();
+            if reconfigure { shared.resync.notify_one(); } else { runner.abort(); }
+            let mut byte = [0];
+            assert_eq!(tokio::time::timeout(Duration::from_secs(3), socket.read(&mut byte)).await.unwrap().unwrap(), 0);
+            runner.abort();
+            assert!(runner.await.unwrap_err().is_cancelled());
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
+    }
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1166,11 +1306,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_probes_only_poll_configuration() {
+    async fn disabled_probes_and_commands_only_poll_configuration() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = crate::config::test_config();
         cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
         cfg.allow_probes = false;
+        cfg.allow_commands = false;
         let (signals, _signal_rx) = mpsc::channel(1);
         let running = tokio::spawn(run(cfg, signals));
         let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -1381,7 +1522,7 @@ mod tests {
             let _ = stream.read(&mut request).await;
             let _ = stream.write_all(response).await;
         });
-        format!("http://{address}")
+        format!("http://fixture.example.com:{}", address.port())
     }
 
     async fn idle_fixture(delay: Duration) -> String {
@@ -1391,7 +1532,7 @@ mod tests {
             let (_stream, _) = listener.accept().await.unwrap();
             tokio::time::sleep(delay).await;
         });
-        format!("http://{address}")
+        format!("http://fixture.example.com:{}", address.port())
     }
 
     async fn read_request(stream: &mut TcpStream) -> Value {
@@ -1502,7 +1643,7 @@ mod tests {
             resolver: resolver_url,
             expected: "192.0.2.1".into(),
         });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = fixture_http_client();
         let start = Instant::now();
         let result = execute(&client, task).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(600));
@@ -1518,7 +1659,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fixtures_check_success_status_keyword_and_body_cap() {
-        let client = reqwest::Client::builder().build().unwrap();
+        let client = fixture_http_client();
         let target =
             fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready")
                 .await;
@@ -1561,9 +1702,9 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut slow = job(format!("http://{address}"));
+        let mut slow = job(format!("http://fixture.example.com:{}", address.port()));
         slow.options = serde_json::json!({"maxLatencyMs": 1});
-        let result = execute(&reqwest::Client::new(), slow).await.unwrap();
+        let result = execute(&fixture_http_client(), slow).await.unwrap();
         assert_eq!(result.status, 2);
         assert_eq!(result.status_code, 200);
     }
@@ -1573,7 +1714,7 @@ mod tests {
         let target = idle_fixture(Duration::from_millis(500)).await;
         let mut stalled = job(target);
         stalled.timeout_ms = 50;
-        let result = execute(&reqwest::Client::new(), stalled).await.unwrap();
+        let result = execute(&fixture_http_client(), stalled).await.unwrap();
         assert_eq!(result.status, 0);
         assert!(result.latency_ms < 300);
     }
@@ -1899,7 +2040,7 @@ mod tests {
                         .await;
                 }
             });
-            let mut builder = target_client_builder().no_proxy();
+            let mut builder = target_client_builder().resolve("localhost", "127.0.0.1:0".parse().unwrap());
             if trusted {
                 builder =
                     builder.add_root_certificate(reqwest::Certificate::from_der(&bytes).unwrap());

@@ -123,10 +123,15 @@ async fn latency_reuses_tcp_and_reports_connection_failure() {
     let client = reqwest::Client::new();
     let sample = execute_latency(&client, target.clone()).await;
     assert!(sample.success && sample.latency_ms.unwrap().is_finite() && sample.error.is_none());
+    assert_eq!(sample.target_id, target.id);
+    assert_eq!(sample.target_version, target.target_version);
     assert!(sample.observed_at <= direct::now() && sample.observed_at + 1 >= direct::now());
     drop(listener);
-    let sample = execute_latency(&client, target).await;
+    target.target_version = "fedcba9876543210".into();
+    let sample = execute_latency(&client, target.clone()).await;
     assert!(!sample.success && sample.latency_ms.is_none() && sample.error.is_some());
+    assert_eq!(sample.target_id, target.id);
+    assert_eq!(sample.target_version, target.target_version);
 }
 
 #[tokio::test]
@@ -138,7 +143,7 @@ async fn monitor_executes_method_options_status_keyword_and_timeout() {
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut target = monitor_target();
-        target.target = format!("http://{}", listener.local_addr().unwrap());
+        target.target = format!("http://fixture.example.com:{}", listener.local_addr().unwrap().port());
         target.method = "POST".into();
         target.expected_status = expected_status.into();
         target.keyword = Some(keyword.into());
@@ -153,7 +158,7 @@ async fn monitor_executes_method_options_status_keyword_and_timeout() {
             respond(&mut socket, status, json!({"data":body})).await;
         });
         let sample = execute_monitor(
-            &reqwest::Client::new(),
+            &super::super::fixture_http_client(),
             target,
             direct::monitor_slot(direct::now(), 60),
         )
@@ -165,10 +170,10 @@ async fn monitor_executes_method_options_status_keyword_and_timeout() {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut target = monitor_target();
-    target.target = format!("http://{}", listener.local_addr().unwrap());
+    target.target = format!("http://fixture.example.com:{}", listener.local_addr().unwrap().port());
     target.timeout_ms = 20;
     let started = Instant::now();
-    let sample = execute_monitor(&reqwest::Client::new(), target, 120)
+    let sample = execute_monitor(&super::super::fixture_http_client(), target, 120)
         .await
         .unwrap();
     assert_eq!(sample.status, 0);

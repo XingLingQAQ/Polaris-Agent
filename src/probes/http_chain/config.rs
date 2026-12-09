@@ -50,7 +50,7 @@ pub(super) fn interpolate(template: &str, values: &HashMap<String, String>) -> R
     Ok(out)
 }
 
-pub(super) fn chain_url(value: &str) -> Result<Url> {
+pub(in crate::probes) fn chain_url(value: &str) -> Result<Url> {
     ensure!(
         !value.is_empty()
             && value.len() <= 8192
@@ -109,7 +109,7 @@ fn header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
 }
 
-pub(super) fn public_url(url: &Url) -> Result<()> {
+pub(in crate::probes) fn public_url(url: &Url) -> Result<()> {
     let host = url
         .host_str()
         .unwrap_or("")

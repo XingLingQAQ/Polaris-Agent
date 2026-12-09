@@ -52,7 +52,10 @@ impl HttpTransport {
         let rejection = crate::retry::Rejection::from_response(&response);
         let bytes = crate::probes::read_limited(response, 64 * 1024).await?;
         if crate::direct::stale_http(batch.kind, status, &bytes) {
-            return Err(crate::direct::MonitorTargetStale.into());
+            return Err(match batch.kind {
+                crate::direct::Kind::Latency => crate::direct::LatencyTargetStale.into(),
+                crate::direct::Kind::Monitor => crate::direct::MonitorTargetStale.into(),
+            });
         }
         if !(200..300).contains(&status) { return Err(rejection.into()); }
         crate::direct::validate_ack(&serde_json::from_slice(&bytes)?, batch.samples.len())

@@ -60,9 +60,20 @@ if ($Uninstall) {
   }
   Say "removing:"
   foreach ($f in $found) { Say "  $f" }
-  if ($task -and $task.Actions.Execute -eq $dest) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+  if ($task -and $task.Actions.Execute -eq $dest) {
+    Disable-ScheduledTask -TaskName $taskName -ErrorAction Stop | Out-Null
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+  }
   if ($owned) {
-    Remove-Item -LiteralPath $dest,$cfg,$marker,$metadata -Force -ErrorAction SilentlyContinue
+    $binary = [IO.Path]::GetFullPath($dest)
+    Get-Process | Where-Object { $_.Path -and [IO.Path]::GetFullPath($_.Path) -eq $binary } | ForEach-Object {
+      Stop-Process -InputObject $_ -Force -ErrorAction Stop
+      if (-not $_.WaitForExit(5000)) { throw "Agent process did not stop: $($_.Id)" }
+    }
+    foreach ($file in @($dest,$cfg,$marker,$metadata)) {
+      if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction Stop }
+    }
     Remove-Item $destDir,$cfgDir -Force -ErrorAction SilentlyContinue
   }
   Say ""
@@ -220,13 +231,13 @@ $savedValues = @{}
 if (Test-Path $cfg) {
   try {
     $saved = Get-Content -Path $cfg -Raw | ConvertFrom-Json
-    $allowed = @('endpoint','token','sample_interval','report_interval','include_nics','exclude_nics','include_mounts','exclude_mounts','insecure','auto_update','collect_gpus','collect_sensors','collect_containers','container_socket','log_file','runtime_revision','service_tier')
+    $allowed = @('endpoint','token','sample_interval','report_interval','include_nics','exclude_nics','include_mounts','exclude_mounts','insecure','auto_update','collect_public_ip','collect_geo','collect_system_meta','collect_interfaces','collect_mounts','collect_processes','allow_probes','allow_commands','collect_gpus','collect_sensors','collect_containers','container_socket','log_file','runtime_revision','service_tier')
     if ($saved -isnot [PSCustomObject]) { throw 'config must be an object' }
     foreach ($property in $saved.PSObject.Properties) {
       if ($allowed -cnotcontains $property.Name) { throw 'configuration contains unsupported fields' }
       $savedValues[$property.Name] = $property.Value
     }
-    foreach ($key in @('collect_gpus','collect_sensors','collect_containers')) {
+    foreach ($key in @('collect_public_ip','collect_geo','collect_system_meta','collect_interfaces','collect_mounts','collect_processes','allow_probes','allow_commands','collect_gpus','collect_sensors','collect_containers')) {
       if ($null -ne $savedValues[$key] -and $savedValues[$key] -isnot [bool]) { throw "$key must be a boolean or null" }
     }
     $socket = $savedValues['container_socket']

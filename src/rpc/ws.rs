@@ -30,6 +30,10 @@ pub struct AgentClient {
     next_id: u64,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("WebSocket method unavailable: {0}")]
+pub struct MethodUnavailable(pub String);
+
 impl AgentClient {
     /// One attempt; the reporting supervisor owns retries.
     /// 单次连接，重试由上报主管理循环负责。
@@ -79,8 +83,14 @@ impl AgentClient {
                         continue;
                     }
                     if let Some(error) = response.get("error") {
+                        if error["code"].as_i64() == Some(-32601) {
+                            return Err(MethodUnavailable(req.method.clone()).into());
+                        }
                         if req.method == "probe_results" && error["code"].as_i64() == Some(-32009) {
                             return Err(crate::direct::MonitorTargetStale.into());
+                        }
+                        if req.method == "latency_results" && error["code"].as_i64() == Some(-32009) {
+                            return Err(crate::direct::LatencyTargetStale.into());
                         }
                         anyhow::bail!("websocket RPC error {}", error["code"]);
                     }

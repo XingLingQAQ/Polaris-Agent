@@ -49,6 +49,14 @@ struct NetCounters {
 }
 
 impl Sampler {
+    pub async fn initial_capture(cfg: crate::config::Config) -> (Self, SysSnapshot) {
+        tokio::task::spawn_blocking(move || {
+            let mut sampler = Self::with_config(cfg.sample_interval_secs, &cfg);
+            let snapshot = sampler.capture();
+            (sampler, snapshot)
+        }).await.expect("initial sampler worker panicked")
+    }
+
     pub fn new(interval_secs: u64) -> Self {
         Self::build(interval_secs, None)
     }

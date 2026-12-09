@@ -16,6 +16,50 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const VERSION_OUTPUT_LIMIT: u64 = 4096;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct UpdateBudget {
+    deadline: Instant,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl UpdateBudget {
+    fn new() -> Self {
+        Self { deadline: Instant::now() + DOWNLOAD_TIMEOUT, cancelled: Default::default() }
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        anyhow::ensure!(!self.cancelled.load(std::sync::atomic::Ordering::Acquire), "update cancelled");
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "update download deadline exceeded");
+        Ok(remaining)
+    }
+}
+
+struct CancelUpdate(UpdateBudget);
+
+impl Drop for CancelUpdate {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn cancellable<T: Send + 'static>(
+    work: impl FnOnce(&UpdateBudget) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let budget = UpdateBudget::new();
+    let _cancel = CancelUpdate(budget.clone());
+    tokio::task::spawn_blocking(move || work(&budget)).await.context("update worker failed")?
+}
+
+pub async fn update_running(cfg: crate::config::Config) -> Result<UpdateResult> {
+    cancellable(move |budget| update_running_with_budget(&cfg, budget)).await
+}
+
+pub async fn check_async() -> Result<UpdateCheck> {
+    cancellable(check_with_budget).await
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -51,7 +95,11 @@ pub struct UpdateCheck {
 }
 
 pub fn check() -> Result<UpdateCheck> {
-    let (_, _, manifest) = fetch_manifest()?;
+    check_with_budget(&UpdateBudget::new())
+}
+
+fn check_with_budget(budget: &UpdateBudget) -> Result<UpdateCheck> {
+    let (_, _, manifest) = fetch_manifest(budget)?;
     let current = env!("CARGO_PKG_VERSION");
     let latest = manifest.version;
     Ok(UpdateCheck {
@@ -62,13 +110,13 @@ pub fn check() -> Result<UpdateCheck> {
     })
 }
 
-pub fn update_running(cfg: &crate::config::Config) -> Result<UpdateResult> {
+fn update_running_with_budget(cfg: &crate::config::Config, budget: &UpdateBudget) -> Result<UpdateResult> {
     #[cfg(not(windows))]
     let _ = cfg;
-    let outcome = update(false)?;
+    let outcome = update_with_budget(false, budget)?;
     #[cfg(windows)]
     if outcome == UpdateResult::Staged {
-        if let Err(error) = schedule_windows_update(cfg) {
+        if let Err(error) = budget.remaining().and_then(|_| schedule_windows_update(cfg, budget)) {
             if let Ok(executable) = std::env::current_exe() {
                 if let Ok(stage) = stage_path(&executable) {
                     let _ = fs::remove_file(stage);
@@ -82,7 +130,7 @@ pub fn update_running(cfg: &crate::config::Config) -> Result<UpdateResult> {
 }
 
 #[cfg(windows)]
-fn schedule_windows_update(cfg: &crate::config::Config) -> Result<()> {
+fn schedule_windows_update(cfg: &crate::config::Config, budget: &UpdateBudget) -> Result<()> {
     use std::os::windows::process::CommandExt;
     let installation = crate::management::load(&cfg.config_path)?;
     anyhow::ensure!(
@@ -105,6 +153,7 @@ fn schedule_windows_update(cfg: &crate::config::Config) -> Result<()> {
     );
     let mut helper = None;
     let outcome = (|| -> Result<()> {
+        budget.remaining()?;
         crate::storage::write_private(&script, include_bytes!("updater/windows-update.ps1"))?;
         let log = OpenOptions::new()
             .create(true)
@@ -146,6 +195,7 @@ fn schedule_windows_update(cfg: &crate::config::Config) -> Result<()> {
         let helper = helper.as_mut().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
+            budget.remaining()?;
             if matches!(fs::read_to_string(&ready).as_deref(), Ok("ready")) {
                 return Ok(());
             }
@@ -170,6 +220,10 @@ fn schedule_windows_update(cfg: &crate::config::Config) -> Result<()> {
 }
 
 pub fn update(rollback: bool) -> Result<UpdateResult> {
+    update_with_budget(rollback, &UpdateBudget::new())
+}
+
+fn update_with_budget(rollback: bool, budget: &UpdateBudget) -> Result<UpdateResult> {
     let executable = std::env::current_exe().context("cannot locate the running executable")?;
     if rollback {
         rollback_executable(&executable)?;
@@ -179,7 +233,7 @@ pub fn update(rollback: bool) -> Result<UpdateResult> {
         bail!("Agent self-update is disabled in containers; replace the container image");
     }
 
-    let (repository, client, manifest) = fetch_manifest()?;
+    let (repository, client, manifest) = fetch_manifest(budget)?;
     let current = env!("CARGO_PKG_VERSION");
     if !update_available(&manifest.version, current)? {
         println!("polaris-agent is already at {current}");
@@ -197,9 +251,10 @@ pub fn update(rollback: bool) -> Result<UpdateResult> {
     }
 
     let binary_url = release_url(&repository, &manifest.tag, &release.file);
-    let response = github_get(&client, &binary_url)?;
-    let bytes = read_bounded(response.into_reader(), MAX_BINARY_BYTES)?;
+    let response = github_get(&client, &binary_url, budget)?;
+    let bytes = read_download(response.into_reader(), MAX_BINARY_BYTES, budget)?;
     verify_package(&bytes, release)?;
+    budget.remaining()?;
 
     #[cfg(windows)]
     {
@@ -218,7 +273,7 @@ pub fn update(rollback: bool) -> Result<UpdateResult> {
 
     #[cfg(unix)]
     {
-        install_unix(&executable, &bytes, &manifest.version)?;
+        install_unix(&executable, &bytes, &manifest.version, budget)?;
         println!(
             "installed polaris-agent {}; restart the service or run it again",
             manifest.version
@@ -245,12 +300,12 @@ fn release_url(repository: &str, tag: &str, file: &str) -> String {
     format!("https://github.com/{repository}/releases/download/{tag}/{file}")
 }
 
-fn github_get(client: &ureq::Agent, url: &str) -> Result<ureq::Response> {
+fn github_get(client: &ureq::Agent, url: &str, budget: &UpdateBudget) -> Result<ureq::Response> {
     let mut next = url.to_owned();
     for _ in 0..5 {
         let parsed = Url::parse(&next)?;
         anyhow::ensure!(parsed.scheme() == "https" && parsed.username().is_empty() && parsed.password().is_none() && parsed.port().is_none() && matches!(parsed.host_str(), Some("api.github.com" | "github.com" | "release-assets.githubusercontent.com")), "invalid GitHub release redirect");
-        let response = match client.get(&next).set("User-Agent", "polaris-agent").set("Accept", "application/vnd.github+json").call() {
+        let response = match client.get(&next).timeout(budget.remaining()?).set("User-Agent", "polaris-agent").set("Accept", "application/vnd.github+json").call() {
             Ok(response) | Err(ureq::Error::Status(_, response)) => response,
             Err(error) => return Err(error.into()),
         };
@@ -267,12 +322,12 @@ fn github_get(client: &ureq::Agent, url: &str) -> Result<ureq::Response> {
     bail!("too many GitHub release redirects")
 }
 
-fn fetch_manifest() -> Result<(String, ureq::Agent, Manifest)> {
+fn fetch_manifest(budget: &UpdateBudget) -> Result<(String, ureq::Agent, Manifest)> {
     let repository = repository()?;
     let client = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(20)).timeout_write(Duration::from_secs(20)).build();
     let manifest_url = format!("https://github.com/{repository}/releases/latest/download/manifest.json");
-    let response = github_get(&client, &manifest_url).with_context(|| format!("cannot query latest Agent release for {repository}; check that a release exists and GitHub is reachable"))?;
-    let raw = read_bounded(response.into_reader(), MAX_MANIFEST_BYTES)?;
+    let response = github_get(&client, &manifest_url, budget).with_context(|| format!("cannot query latest Agent release for {repository}; check that a release exists and GitHub is reachable"))?;
+    let raw = read_download(response.into_reader(), MAX_MANIFEST_BYTES, budget)?;
     let manifest: Manifest = serde_json::from_slice(&raw).context("invalid release manifest")?;
     let tag = manifest.tag.as_str();
     let version = manifest.version.as_str();
@@ -344,6 +399,19 @@ fn newer_version(candidate: &str, current: &str) -> bool {
         values.try_into().ok()
     }
     matches!((parts(candidate), parts(current)), (Some(next), Some(now)) if next > now)
+}
+
+fn read_download(mut reader: impl Read, limit: u64, budget: &UpdateBudget) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        budget.remaining()?;
+        let count = reader.read(&mut buffer)?;
+        budget.remaining()?;
+        if count == 0 { return Ok(bytes); }
+        anyhow::ensure!(bytes.len() as u64 + count as u64 <= limit, "download exceeds its size limit");
+        bytes.extend_from_slice(&buffer[..count]);
+    }
 }
 
 fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
@@ -441,7 +509,7 @@ fn run_version(path: &Path) -> Result<(bool, Vec<u8>)> {
 #[cfg(unix)]
 // 校验暂存程序后保留硬链接备份，最后以重命名替换运行文件。
 // Validate the staged executable, retain a hard-link backup, then rename into place.
-fn install_unix(executable: &Path, bytes: &[u8], version: &str) -> Result<()> {
+fn install_unix(executable: &Path, bytes: &[u8], version: &str, budget: &UpdateBudget) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let stage = stage_path(executable)?;
@@ -458,7 +526,7 @@ fn install_unix(executable: &Path, bytes: &[u8], version: &str) -> Result<()> {
         let _ = fs::remove_file(&stage);
         return Err(error).context("cannot preserve Agent permissions");
     }
-    if let Err(error) = validate_executable(&stage, version) {
+    if let Err(error) = validate_executable(&stage, version).and_then(|_| budget.remaining().map(|_| ())) {
         let _ = fs::remove_file(&stage);
         return Err(error);
     }
@@ -484,7 +552,7 @@ fn install_unix(executable: &Path, bytes: &[u8], version: &str) -> Result<()> {
         let _ = fs::remove_file(&stage);
         return Err(error).context("cannot retain previous Agent version");
     }
-    if let Err(error) = replace_staged_with(&stage, executable, |from, to| fs::rename(from, to)) {
+    if let Err(error) = budget.remaining().and_then(|_| replace_staged_with(&stage, executable, |from, to| fs::rename(from, to)).map_err(Into::into)) {
         let _ = fs::remove_file(&stage);
         return Err(error)
             .context("atomic Agent replacement failed; original executable is intact");
@@ -564,6 +632,45 @@ pub fn is_container() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_trickle_download_has_a_total_deadline() {
+        use super::*;
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                thread::sleep(Duration::from_millis(10));
+                bytes[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut budget = UpdateBudget::new();
+        budget.deadline = Instant::now() + Duration::from_millis(40);
+        let started = Instant::now();
+        assert!(read_download(Trickle, MAX_BINARY_BYTES, &budget).unwrap_err().to_string().contains("deadline"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(github_get(&ureq::Agent::new(), "https://github.com/no-network", &budget).unwrap_err().to_string().contains("deadline"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_update_worker_stops_before_applying() {
+        use super::*;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, blocked) = mpsc::channel();
+        let (finished, completion) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(cancellable(move |budget| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            let cancelled = budget.remaining().is_err();
+            finished.send(cancelled).unwrap();
+            Ok(())
+        }));
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert!(completion.await.unwrap());
+    }
+
     use super::*;
 
     #[test]

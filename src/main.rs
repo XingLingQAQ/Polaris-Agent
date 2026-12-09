@@ -44,9 +44,37 @@ enum SessionEnd {
     Reconfigured(polaris_agent::runtime_config::Reconfiguration),
 }
 
+#[derive(Default)]
 struct UpdateSchedule {
     enabled: bool,
     last_attempt: Option<tokio::time::Instant>,
+    worker: Option<tokio::task::JoinHandle<anyhow::Result<polaris_agent::updater::UpdateResult>>>,
+}
+
+impl UpdateSchedule {
+    fn cancel(&mut self) {
+        if let Some(worker) = &self.worker { worker.abort(); }
+    }
+
+    async fn finished(&mut self) -> bool {
+        let Some(worker) = &mut self.worker else { return std::future::pending().await; };
+        let result = worker.await;
+        self.worker = None;
+        match result {
+            Ok(result) => {
+                if let Err(error) = &result { warn!(err = %describe(error), "automatic Agent update failed"); }
+                update_should_exit(result)
+            }
+            Err(error) if error.is_cancelled() => false,
+            Err(error) => { warn!(%error, "automatic Agent update worker failed"); false }
+        }
+    }
+}
+
+impl Drop for UpdateSchedule {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker { worker.abort(); }
+    }
 }
 
 fn update_due(
@@ -66,36 +94,17 @@ fn update_should_exit(result: anyhow::Result<polaris_agent::updater::UpdateResul
 
 async fn check_auto_update(cfg: &Config, schedule: &mut UpdateSchedule) -> bool {
     let now = tokio::time::Instant::now();
+    if schedule.worker.as_ref().is_some_and(|worker| !worker.is_finished()) { return false; }
+    if schedule.worker.is_some() { return schedule.finished().await; }
     if !update_due(schedule.enabled, schedule.last_attempt, now) {
         return false;
     }
     schedule.last_attempt = Some(now);
     let update_config = cfg.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        polaris_agent::updater::update_running(&update_config)
-    })
-    .await;
-    match result {
-        Ok(Ok(outcome)) => {
-            if update_should_exit(Ok(outcome)) {
-                info!("Agent update ready; exiting for the managed restart");
-                true
-            } else if outcome == polaris_agent::updater::UpdateResult::Staged {
-                warn!("automatic update returned a manual staging result; keeping current process running");
-                false
-            } else {
-                false
-            }
-        }
-        Ok(Err(err)) => {
-            warn!(err = %describe(&err), "automatic Agent update failed; next scheduled check in 24 hours");
-            false
-        }
-        Err(err) => {
-            warn!(err = %err, "automatic Agent update worker failed; next scheduled check in 24 hours");
-            false
-        }
-    }
+    schedule.worker = Some(tokio::spawn(async move {
+        polaris_agent::updater::update_running(update_config).await
+    }));
+    false
 }
 
 async fn recovery_loop<T, F, Fut>(
@@ -114,6 +123,10 @@ async fn recovery_loop<T, F, Fut>(
         match connect().await {
             Ok(client) => {
                 let _ = sender.send(client).await;
+                return;
+            }
+            Err(err) if err.is::<rpc::ws::MethodUnavailable>() => {
+                warn!("WebSocket RPC unavailable; keeping HTTP transport");
                 return;
             }
             Err(err) => pause = retry.fail(&err, "websocket recovery"),
@@ -152,7 +165,7 @@ async fn wait_for_delivery(receipt: tokio::sync::oneshot::Receiver<()>) {
 fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(agent_main());
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    runtime.shutdown_timeout(Duration::from_millis(100));
     result
 }
 
@@ -170,7 +183,7 @@ async fn agent_main() -> anyhow::Result<()> {
         result = &mut running => result,
         _ = shutdown::wait() => {
             info!("stopping Agent; allowing up to five seconds for final reports");
-            match tokio::time::timeout(Duration::from_secs(5), &mut running).await {
+            match tokio::time::timeout(Duration::from_millis(4800), &mut running).await {
                 Ok(result) => result,
                 Err(_) => { warn!("shutdown deadline reached; unacknowledged data remains unsent"); Ok(()) }
             }
@@ -258,7 +271,16 @@ fn start_sample_task(mut capture: impl FnMut() -> (sysstat::SysSnapshot, i64) + 
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if sender.try_send(capture()).is_err() {
+            let result = tokio::task::spawn_blocking(move || {
+                let sample = capture();
+                (capture, sample)
+            }).await;
+            let (next_capture, sample) = match result {
+                Ok(result) => result,
+                Err(error) => { error!(%error, "sampler worker failed"); return; }
+            };
+            capture = next_capture;
+            if sender.try_send(sample).is_err() {
                 warn!("sample buffer full or receiver closed; sample discarded");
             }
         }
@@ -267,13 +289,12 @@ fn start_sample_task(mut capture: impl FnMut() -> (sysstat::SysSnapshot, i64) + 
 }
 
 impl SamplingState {
-    fn new(cfg: &Config) -> Self {
+    async fn new(cfg: &Config) -> Self {
         let hardware = sysstat::hardware::HardwareTelemetry::start(cfg.collect_gpus, cfg.collect_sensors)
             .with_containers(cfg.collect_containers, cfg.container_socket.as_deref());
-        let mut sampler = sysstat::Sampler::with_config(cfg.sample_interval_secs, cfg);
+        let (sampler, mut snapshot) = sysstat::Sampler::initial_capture(cfg.clone()).await;
         let mut aggregator = sysstat::MinuteAggregator::default();
         let mut finalized = VecDeque::new();
-        let mut snapshot = sampler.capture();
         hardware.reader().apply(&mut snapshot);
         let latest = record_aggregate(snapshot, observed_at(), &mut aggregator, &mut finalized);
         let (samples, sampler_task) = start_sampler(sampler, cfg.sample_interval_secs, hardware.reader());
@@ -292,8 +313,15 @@ impl SamplingState {
         }
         self.hardware.reader().apply(&mut self.latest.0);
         self.latest.0.apply_collection_config(cfg);
-        let sampler = sysstat::Sampler::with_config(cfg.sample_interval_secs, cfg);
-        (self.samples, self.sampler_task) = start_sampler(sampler, cfg.sample_interval_secs, self.hardware.reader());
+        let config = cfg.clone();
+        let hardware = self.hardware.reader();
+        let mut sampler = None;
+        (self.samples, self.sampler_task) = start_sample_task(move || {
+            let sampler = sampler.get_or_insert_with(|| sysstat::Sampler::with_config(config.sample_interval_secs, &config));
+            let mut snapshot = sampler.capture();
+            hardware.apply(&mut snapshot);
+            (snapshot, observed_at())
+        }, Duration::from_secs(cfg.sample_interval_secs));
     }
 }
 
@@ -341,9 +369,11 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
     let mut retry = Retry::new(RESTART_PAUSE, Duration::from_secs(60));
     let mut transport = Transport::WebSocket;
     let mut recovered_ws = None;
+    let mut ws_disabled = false;
     let mut update_schedule = UpdateSchedule {
         enabled: cfg.auto_update && polaris_agent::runtime_config::auto_update_supported(&cfg),
-        last_attempt: None,
+        worker: None,
+        ..Default::default()
     };
     if cfg.auto_update && !update_schedule.enabled {
         warn!("automatic Agent updates require a supervised installation outside containers");
@@ -352,7 +382,7 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
     // Keep undelivered frames across reporting sessions.
     // 跨上报会话保留未送达的帧。
     let mut pending = FrameQueue::default();
-    let mut sampling = SamplingState::new(&cfg);
+    let mut sampling = SamplingState::new(&cfg).await;
 
     // Built once. Rebuilding per attempt would re-parse the URL every five
     // seconds on a host that cannot reach us at all.
@@ -394,6 +424,7 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
                     &mut sampling,
                     &mut update_schedule,
                     &mut signal_rx,
+                    !ws_disabled,
                 )
                 .await
             }
@@ -409,6 +440,7 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
                 let Some((next, applied)) = request.claim_and_commit() else {
                     continue;
                 };
+                update_schedule.cancel();
                 apply_reconfiguration(&mut cfg, *next, &mut extras, &mut sampling, &mut pending).await;
                 update_schedule.enabled =
                     cfg.auto_update && polaris_agent::runtime_config::auto_update_supported(&cfg);
@@ -432,6 +464,12 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
             }
             Err(e) if transport == Transport::WebSocket => {
                 let ws_failures = retry.failures().saturating_add(1);
+                if e.is::<rpc::ws::MethodUnavailable>() {
+                    ws_disabled = true;
+                    transport = Transport::Http;
+                    warn!("WebSocket RPC method unavailable; using HTTP for this run");
+                    continue;
+                }
                 let upgrade_refused = e.downcast_ref::<polaris_agent::retry::Rejection>()
                     .is_some_and(|rejected| rejected.status == 426);
                 if (upgrade_refused || ws_failures >= WS_ATTEMPTS_BEFORE_FALLBACK) && !polaris_agent::retry::is_rejected(&e) {
@@ -458,6 +496,9 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                updated = update_schedule.finished() => {
+                    if updated { return Ok(()); }
+                }
                 Some((snapshot, at)) = sampling.samples.recv() => {
                     sampling.latest = record_aggregate(snapshot, at, &mut sampling.aggregator, &mut sampling.finalized);
                 }
@@ -471,6 +512,7 @@ async fn run_forever(mut cfg: Config, mut extras: sysstat::AgentExtras) -> anyho
                     }
                     Signal::Reconfigure(request) => {
                         if let Some((next, applied)) = request.claim_and_commit() {
+                            update_schedule.cancel();
                             apply_reconfiguration(&mut cfg, *next, &mut extras, &mut sampling, &mut pending).await;
                             update_schedule.enabled = cfg.auto_update && polaris_agent::runtime_config::auto_update_supported(&cfg);
                             let _ = applied.send(Ok(()));
@@ -554,6 +596,8 @@ async fn session_ws(
         return Ok(SessionEnd::Updated);
     }
     let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+    let mut http_methods = std::collections::HashSet::new();
+    let http = HttpTransport::new(cfg)?;
 
     loop {
         tokio::select! {
@@ -562,6 +606,14 @@ async fn session_ws(
                 continue;
             }
             _ = report_ticker.tick() => {}
+            updated = update_schedule.finished() => {
+                if updated {
+                    stop_and_drain(sampler_task, samples, aggregator, finalized, latest).await;
+                    flush_final_ws(&mut client, finalized, latest).await;
+                    return Ok(SessionEnd::Updated);
+                }
+                continue;
+            }
             frame = client.next_frame() => {
                 if frame.is_none() {
                     anyhow::bail!("websocket closed by server");
@@ -578,8 +630,8 @@ async fn session_ws(
                         report.complete(Err(anyhow::anyhow!("direct batch expired or invalidated")));
                         continue;
                     };
-                    let result = client.send(batch.frame()).await;
-                    let reconnect = result.as_ref().err().filter(|e| !e.is::<polaris_agent::direct::MonitorTargetStale>()).map(|e| anyhow::anyhow!("{e:#}"));
+                    let result = send_direct_ws(&mut client, &http, &mut http_methods, batch).await;
+                    let reconnect = result.as_ref().err().filter(|e| !e.is::<polaris_agent::direct::MonitorTargetStale>() && !e.is::<polaris_agent::direct::LatencyTargetStale>() && !http_methods.contains(batch.kind.method())).map(|e| anyhow::anyhow!("{e:#}"));
                     report.complete(result);
                     if let Some(error) = reconnect { return Err(error); }
                     continue;
@@ -632,6 +684,22 @@ async fn session_ws(
             return Ok(SessionEnd::Updated);
         }
     }
+}
+
+async fn send_direct_ws(
+    client: &mut AgentClient,
+    http: &HttpTransport,
+    http_methods: &mut std::collections::HashSet<&'static str>,
+    batch: &polaris_agent::direct::Batch,
+) -> anyhow::Result<()> {
+    let method = batch.kind.method();
+    if !http_methods.contains(method) {
+        match client.send(batch.frame()).await {
+            Err(error) if error.is::<rpc::ws::MethodUnavailable>() => { http_methods.insert(method); }
+            result => return result,
+        }
+    }
+    http.send_direct(batch).await
 }
 
 fn can_auto_update(delivered: bool, pending: &FrameQueue, finalized: &VecDeque<sysstat::FinalizedAggregate>) -> bool {
@@ -748,11 +816,12 @@ async fn session_http(
     sampling: &mut SamplingState,
     update_schedule: &mut UpdateSchedule,
     signals: &mut tokio::sync::mpsc::Receiver<Signal>,
+    allow_ws_recovery: bool,
 ) -> anyhow::Result<SessionEnd> {
     let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(1);
     let retry_cfg = cfg.clone();
     let retry_extras = extras.clone();
-    let _retry_task = AbortOnDrop(tokio::spawn(recovery_loop(
+    let _retry_task = allow_ws_recovery.then(|| AbortOnDrop(tokio::spawn(recovery_loop(
         WS_RETRY_INTERVAL,
         move || {
             let cfg = retry_cfg.clone();
@@ -764,7 +833,7 @@ async fn session_http(
             }
         },
         ws_tx,
-    )));
+    ))));
     let mut retry = Retry::new(RESTART_PAUSE, Duration::from_secs(60));
     let mut last_basic_report = None;
     let SamplingState { aggregator, finalized, latest, samples, sampler_task, .. } = sampling;
@@ -779,6 +848,14 @@ async fn session_http(
                 continue;
             }
             _ = report_ticker.tick() => { if !retry.ready() { continue; } }
+            updated = update_schedule.finished() => {
+                if updated {
+                    stop_and_drain(sampler_task, samples, aggregator, finalized, latest).await;
+                    flush_final_http(http, pending, finalized, latest).await;
+                    return Ok(SessionEnd::Updated);
+                }
+                continue;
+            }
             _ = tokio::time::sleep_until(retry.deadline()), if retry.failures() > 0 => {}
             Some(client) = ws_rx.recv() => return Ok(SessionEnd::Recovered(client)),
             _ = shutdown::wait() => {
@@ -904,7 +981,7 @@ mod tests {
         cfg.collect_interfaces = true;
         cfg.collect_mounts = true;
         cfg.collect_processes = true;
-        let mut sampling = SamplingState::new(&cfg);
+        let mut sampling = SamplingState::new(&cfg).await;
         sampling.latest.0.process_count = Some(123);
         sampling.latest.0.tcp_conns = Some(456);
         let network = sampling.latest.0.net_total_up;
@@ -1045,12 +1122,12 @@ mod tests {
         });
         let mut pending = FrameQueue::default();
         pending.push(rpc::RpcRequest::notification("report", serde_json::json!({"sequence":42})));
-        let mut sampling = SamplingState::new(&cfg);
-        let mut schedule = UpdateSchedule { enabled: false, last_attempt: None };
+        let mut sampling = SamplingState::new(&cfg).await;
+        let mut schedule = UpdateSchedule::default();
         let transport = HttpTransport::new(&cfg).unwrap();
         let extras = sysstat::AgentExtras::fallback();
         let result = tokio::time::timeout(Duration::from_secs(12), session_http(&cfg, &extras, &transport,
-            &mut pending, &mut sampling, &mut schedule, &mut signal_rx)).await.unwrap().unwrap();
+            &mut pending, &mut sampling, &mut schedule, &mut signal_rx, true)).await.unwrap().unwrap();
         assert!(matches!(result, SessionEnd::Commanded));
         assert!(pending.is_empty());
         server.await.unwrap();
@@ -1112,14 +1189,17 @@ mod tests {
             (sysstat::SysSnapshot::default(), 55 + n * 5)
         }, Duration::from_secs(5));
         tokio::task::yield_now().await;
+        let mut captured = Vec::new();
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
+            captured.push(samples.recv().await.unwrap());
         }
         let mut aggregator = sysstat::MinuteAggregator::default();
         let mut finalized = VecDeque::new();
         let mut latest = (sysstat::SysSnapshot::default(), 55);
-        drain_samples(&mut samples, &mut aggregator, &mut finalized, &mut latest);
+        for (snapshot, at) in captured {
+            latest = record_aggregate(snapshot, at, &mut aggregator, &mut finalized);
+        }
         assert_eq!(latest.1, 70);
         assert_eq!(finalized.len(), 0);
         let (snapshot, at) = (sysstat::SysSnapshot::default(), 120);
@@ -1235,9 +1315,9 @@ mod tests {
         };
         let mut pending = FrameQueue::default();
         for sequence in 1..=2 { pending.push(rpc::RpcRequest::notification("report", serde_json::json!({"sequence":sequence}))); }
-        let mut schedule = UpdateSchedule { enabled: false, last_attempt: None };
+        let mut schedule = UpdateSchedule::default();
         let (_sender, mut signals) = tokio::sync::mpsc::channel(1);
-        let _ = session_ws(&cfg, &sysstat::AgentExtras::fallback(), &mut pending, &mut SamplingState::new(&cfg), None, &mut schedule, &mut signals, &mut Retry::new(RESTART_PAUSE, Duration::from_secs(60))).await;
+        let _ = session_ws(&cfg, &sysstat::AgentExtras::fallback(), &mut pending, &mut SamplingState::new(&cfg).await, None, &mut schedule, &mut signals, &mut Retry::new(RESTART_PAUSE, Duration::from_secs(60))).await;
         let queued = pending.take();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].params["sequence"], 1);
@@ -1310,16 +1390,13 @@ mod tests {
         for frame in frames {
             pending.push(frame);
         }
-        let mut update_schedule = UpdateSchedule {
-            enabled: false,
-            last_attempt: None,
-        };
+        let mut update_schedule = UpdateSchedule::default();
         let (_sender, mut signals) = tokio::sync::mpsc::channel(1);
         let result = session_ws(
             &cfg,
             &sysstat::AgentExtras::fallback(),
             &mut pending,
-            &mut SamplingState::new(&cfg),
+            &mut SamplingState::new(&cfg).await,
             None,
             &mut update_schedule,
             &mut signals,
@@ -1374,6 +1451,98 @@ mod tests {
         );
         task.await.unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_update_worker_never_blocks_transport_and_can_be_cancelled() {
+        let mut schedule = UpdateSchedule {
+            enabled: true,
+            worker: Some(tokio::spawn(std::future::pending())),
+            ..Default::default()
+        };
+        let cfg = telemetry_config();
+        let handle = schedule.worker.as_ref().unwrap().abort_handle();
+        assert!(!tokio::time::timeout(Duration::from_millis(100), check_auto_update(&cfg, &mut schedule)).await.unwrap());
+        schedule.cancel();
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished());
+        schedule.worker = Some(tokio::spawn(async { Ok(polaris_agent::updater::UpdateResult::Applied) }));
+        while !schedule.worker.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; }
+        assert!(check_auto_update(&cfg, &mut schedule).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_sampling_does_not_block_timers_or_shutdown() {
+        let snapshot = sysstat::SysSnapshot::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut started = Some(started);
+        let (mut samples, mut task) = start_sample_task(move || {
+            started.take().unwrap().send(()).unwrap();
+            blocked.recv().unwrap();
+            (snapshot.clone(), 0)
+        }, Duration::from_millis(1));
+        tokio::time::timeout(Duration::from_secs(2), ready).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_millis(100), tokio::time::sleep(Duration::from_millis(5))).await.unwrap();
+        task.0.abort();
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut task.0).await.unwrap().unwrap_err().is_cancelled());
+        assert!(samples.recv().await.is_none());
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_direct_ws_method_uses_http_without_reconnecting() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = telemetry_config();
+        cfg.endpoint = format!("http://{}", ws_listener.local_addr().unwrap());
+        let mut http_cfg = cfg.clone();
+        http_cfg.endpoint = format!("http://{}", http_listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for missing in [true, false] {
+                let frame = ws.next().await.unwrap().unwrap();
+                let request: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(request["method"], if missing { "probe_results" } else { "report" });
+                let reply = if missing {
+                    serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601}})
+                } else {
+                    serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{"ack":true,"ignored":false}})
+                };
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        let http_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let (mut socket, _) = http_listener.accept().await.unwrap();
+                let mut request = [0; 8192];
+                let length = socket.read(&mut request).await.unwrap();
+                assert!(String::from_utf8_lossy(&request[..length]).contains("/probe-results/"));
+                let body = r#"{"ok":true,"accepted":1,"duplicate":0,"rejected":0}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let mut ws = AgentClient::connect(&cfg).await.unwrap();
+        let http = HttpTransport::new(&http_cfg).unwrap();
+        let mut unsupported = std::collections::HashSet::new();
+        let batch = polaris_agent::direct::Batch::new(polaris_agent::direct::Kind::Monitor, vec![serde_json::json!({})]).unwrap();
+        for _ in 0..2 { send_direct_ws(&mut ws, &http, &mut unsupported, &batch).await.unwrap(); }
+        ws.send(rpc::RpcRequest::notification("report", serde_json::json!({}))).await.unwrap();
+        server.await.unwrap();
+        http_server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn method_not_found_stops_websocket_recovery_attempts() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<()>(1);
+        recovery_loop(Duration::from_secs(1), || async {
+            Err(rpc::ws::MethodUnavailable("basicReport".into()).into())
+        }, sender).await;
+        assert!(receiver.recv().await.is_none());
     }
 
     #[test]

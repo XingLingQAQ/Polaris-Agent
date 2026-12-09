@@ -113,7 +113,7 @@ async fn lookup(
             .collect());
     }
     let servers = if resolver.is_empty() {
-        tokio::task::spawn_blocking(system_servers).await??
+        system_servers().await?
     } else {
         tokio::net::lookup_host(resolver).await?.collect()
     };
@@ -128,20 +128,19 @@ async fn lookup(
     Err(last)
 }
 
-fn system_servers() -> Result<Vec<SocketAddr>> {
+async fn system_servers() -> Result<Vec<SocketAddr>> {
     #[cfg(target_os = "windows")]
     let text = {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new("powershell.exe")
-            .args([
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command.args([
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 "Get-DnsClientServerAddress | ForEach-Object { $_.ServerAddresses }",
             ])
-            .creation_flags(0x08000000)
-            .output()?;
+            .creation_flags(0x08000000);
+        let output = system_command_output(command, Duration::from_secs(5)).await?;
         ensure!(
             output.status.success(),
             "system DNS configuration unavailable"
@@ -149,7 +148,7 @@ fn system_servers() -> Result<Vec<SocketAddr>> {
         String::from_utf8(output.stdout)?
     };
     #[cfg(not(target_os = "windows"))]
-    let text = std::fs::read_to_string("/etc/resolv.conf")?
+    let text = tokio::fs::read_to_string("/etc/resolv.conf").await?
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -164,6 +163,14 @@ fn system_servers() -> Result<Vec<SocketAddr>> {
         .filter_map(|line| line.trim().parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, 53))
         .collect())
+}
+
+#[cfg(any(windows, test))]
+async fn system_command_output(mut command: tokio::process::Command, timeout: Duration) -> Result<std::process::Output> {
+    command.kill_on_drop(true);
+    tokio::time::timeout(timeout, command.output())
+        .await.map_err(|_| anyhow!("system DNS configuration timed out"))?
+        .map_err(Into::into)
 }
 
 fn question(host: &str, qtype: u16, id: u16) -> Result<Vec<u8>> {

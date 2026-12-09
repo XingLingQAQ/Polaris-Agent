@@ -268,6 +268,7 @@ impl SyncState {
         let path = url.path().replacen("/push/", "/config/", 1);
         url.set_path(&path);
         let targets = self.direct.snapshot();
+        let latency_epoch = targets.epoch(crate::direct::Kind::Latency);
         let monitor_epoch = targets.epoch(crate::direct::Kind::Monitor);
         let request = ConfigReport {
             latency_targets_version: targets.latency_targets_version,
@@ -277,8 +278,8 @@ impl SyncState {
                 "config": RuntimeConfig::current(cfg),
                 "installation": {
                     "service_tier": cfg.service_tier,
-                    "config_path": cfg.config_path.to_string_lossy(),
-                    "executable_path": std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+                    "config_path": cfg.collect_system_meta.then(|| cfg.config_path.to_string_lossy()),
+                    "executable_path": cfg.collect_system_meta.then(|| std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default()),
                     "auto_update_supported": auto_update_supported(cfg),
                 },
                 "error": self.error,
@@ -290,12 +291,14 @@ impl SyncState {
         }
         let bytes = crate::probes::read_limited(response, 8 * 1024 * 1024).await?;
         let mut reply: Reply = serde_json::from_slice(&bytes)?;
+        reply.latency_epoch = latency_epoch;
         reply.monitor_epoch = monitor_epoch;
         Ok(reply)
     }
 
     fn apply_targets(&self, reply: &mut Reply) -> Result<bool> {
         let mut targets = self.direct.targets.lock().unwrap();
+        anyhow::ensure!(reply.latency_epoch == targets.epoch(crate::direct::Kind::Latency), "latency configuration invalidated during exchange");
         anyhow::ensure!(reply.monitor_epoch == targets.epoch(crate::direct::Kind::Monitor), "monitor configuration invalidated during exchange");
         targets.apply(std::mem::take(&mut reply.targets))
     }
@@ -323,6 +326,7 @@ impl SyncState {
             let completion = wait_for_claim(&state, claimed, Duration::from_secs(45)).await?;
             completion.await.context("sampler configuration was interrupted")?
                 .map_err(anyhow::Error::msg)?;
+            self.direct.targets.lock().unwrap().execution_epoch += 1;
             *cfg = next;
             self.revision = Some(desired.revision);
             Ok::<_, anyhow::Error>(())
@@ -351,6 +355,8 @@ struct Reply {
     #[serde(flatten)]
     targets: crate::direct::TargetUpdate,
     #[serde(skip)]
+    latency_epoch: u64,
+    #[serde(skip)]
     monitor_epoch: u64,
 }
 
@@ -369,13 +375,66 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn installation_paths_follow_system_metadata_privacy() {
+        use crate::direct::tests::{read_request, respond};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::test_config();
+        cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.config_path = std::path::PathBuf::from("private-local-config.json");
+        let server = tokio::spawn(async move {
+            for enabled in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (_, body) = read_request(&mut socket).await;
+                for field in ["config_path", "executable_path"] {
+                    assert_eq!(body["installation"][field].is_string(), enabled, "{body}");
+                    assert_eq!(body["installation"][field].is_null(), !enabled);
+                }
+                respond(&mut socket, 200, json!({"runtime_config":null})).await;
+            }
+        });
+        let state = SyncState::new(&cfg);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for enabled in [false, true] {
+            cfg.collect_system_meta = enabled;
+            state.exchange(&client, &cfg).await.unwrap();
+        }
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn config_response_cannot_overwrite_a_stale_invalidation() {
+        for kind in [crate::direct::Kind::Latency, crate::direct::Kind::Monitor] {
+            let state = SyncState::new(&crate::config::test_config());
+            let mut reply: Reply = serde_json::from_value(json!({
+                "runtime_config":null, "monitor_targets_version":"old",
+                "monitor_targets":[crate::direct::tests::monitor_target()],
+                "latency_targets_version":"old",
+                "latency_targets":[crate::direct::tests::latency_target()]
+            })).unwrap();
+            match kind {
+                crate::direct::Kind::Latency => {
+                    assert!(state.direct.invalidate_latency(reply.latency_epoch));
+                }
+                crate::direct::Kind::Monitor => {
+                    assert!(state.direct.invalidate_monitors(reply.monitor_epoch));
+                }
+            }
+            assert!(state.apply_targets(&mut reply).is_err());
+            let targets = state.direct.snapshot();
+            assert!(targets.latency_targets_version.is_none());
+            assert!(targets.monitor_targets_version.is_none());
+            assert!(targets.latency.is_empty() && targets.monitors.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn configuration_exchange_omits_missing_versions_and_applies_incremental_targets() {
         use crate::direct::tests::{latency_target, monitor_target, read_request, respond};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = crate::config::test_config();
         cfg.endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for turn in 0..3 {
+            for turn in 0..4 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let (path, body) = read_request(&mut socket).await;
                 assert_eq!(path, "POST /api/public/agent/config/fixture HTTP/1.1");
@@ -383,7 +442,7 @@ mod tests {
                     assert!(body.get("latency_targets_version").is_none());
                     assert!(body.get("monitor_targets_version").is_none());
                 } else {
-                    assert_eq!(body["latency_targets_version"], "l1");
+                    assert_eq!(body["latency_targets_version"], if turn == 3 { "l2" } else { "l1" });
                     assert_eq!(body["monitor_targets_version"], "m1");
                 }
                 let reply = match turn {
@@ -393,8 +452,13 @@ mod tests {
                     1 => {
                         json!({"runtime_config":null,"latency_targets_version":"l1","latency_targets_unchanged":true,"monitor_targets_version":"m1","monitor_targets_unchanged":true})
                     }
+                    2 => {
+                        let mut target = latency_target();
+                        target.target_version = "fedcba9876543210".into();
+                        json!({"runtime_config":null,"latency_targets_version":"l2","latency_targets":[target],"monitor_targets_version":"m1","monitor_targets_unchanged":true})
+                    }
                     _ => {
-                        json!({"runtime_config":null,"latency_targets_version":"l2","latency_targets":[],"monitor_targets_version":"m2","monitor_targets":[]})
+                        json!({"runtime_config":null,"latency_targets_version":"l3","latency_targets":[],"monitor_targets_version":"m2","monitor_targets":[]})
                     }
                 };
                 respond(&mut socket, 200, reply).await;
@@ -408,6 +472,11 @@ mod tests {
         assert_eq!(sync.direct.snapshot().monitors, vec![monitor_target()]);
         assert!(!sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
         assert_eq!(sync.direct.snapshot().latency, vec![latency_target()]);
+        assert_eq!(sync.direct.snapshot().monitors, vec![monitor_target()]);
+        assert!(sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
+        let mut updated_target = latency_target();
+        updated_target.target_version = "fedcba9876543210".into();
+        assert_eq!(sync.direct.snapshot().latency, vec![updated_target]);
         assert_eq!(sync.direct.snapshot().monitors, vec![monitor_target()]);
         assert!(sync.synchronize(&client, &mut cfg, &signals).await.unwrap());
         assert!(
