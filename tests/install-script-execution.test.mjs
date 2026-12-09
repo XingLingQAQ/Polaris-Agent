@@ -153,13 +153,32 @@ mv() {
 }
 systemctl() { printf 'systemctl %s\\n' "$*" >> "$FIXTURE_SERVICE_LOG"; return 1; }
 supervisorctl() { printf 'unexpected supervisorctl\\n' >> "$FIXTURE_SERVICE_LOG"; return 1; }
-crontab() { printf 'unexpected crontab\\n' >> "$FIXTURE_SERVICE_LOG"; return 1; }
+crontab() {
+  printf 'crontab %s\\n' "$*" >> "$FIXTURE_SERVICE_LOG"
+  case "$*" in
+    -l)
+      if [ -f "$FIXTURE_TMP/crontab" ]; then
+        command cat "$FIXTURE_TMP/crontab"
+      else
+        printf 'no crontab for fixture\\n' >&2
+        return 1
+      fi ;;
+    -) command cat > "$FIXTURE_TMP/crontab" ;;
+    *) return 2 ;;
+  esac
+}
 launchctl() { printf 'unexpected launchctl\\n' >> "$FIXTURE_SERVICE_LOG"; return 1; }
 nohup() { printf 'unexpected nohup\\n' >> "$FIXTURE_SERVICE_LOG"; return 1; }
 docker() { printf 'docker %s\\n' "$*" >> "$FIXTURE_SERVICE_LOG"; }
-pgrep() { return 1; }
+ps() {
+  case "$*" in
+    '-ww -e -o pid= -o args=') return 0 ;;
+    '-p 2147483647 -o pid=') return 1 ;;
+    *) printf 'unexpected ps %s\\n' "$*" >> "$FIXTURE_SERVICE_LOG"; return 2 ;;
+  esac
+}
 sleep() { :; }
-for name in curl systemctl supervisorctl crontab launchctl nohup docker; do
+for name in curl systemctl supervisorctl crontab launchctl nohup docker ps; do
   [ "$(command -v "$name")" = "$name" ] || exit 90
 done
 PATH="${shellRoot}/stubs:$PATH"
@@ -230,7 +249,7 @@ if [ "\${FIXTURE_UNINSTALL:-0}" = 1 ]; then set -- "$@" --uninstall; fi
     const result = run('sh', [wrapper], { env });
     const serviceLogPath = join(fixture, 'services.log');
     const serviceLog = existsSync(serviceLogPath) ? readFileSync(serviceLogPath, 'utf8') : '';
-    assert.doesNotMatch(serviceLog, /unexpected|systemctl (?!is-system-running)/);
+    assert.doesNotMatch(serviceLog, /unexpected|crontab|systemctl (?!is-system-running)/);
     assert.equal(existsSync(join(cfgDir, '.polaris-agent-transaction')), false, 'completed transaction is removed');
     assert.equal(existsSync(join(binDir, '.polaris-agent-install.lock')), false, 'installer lock is removed');
     assert.equal(existsSync(join(binDir, '.polaris-agent-install.gate')), false, 'installer lock gate is removed');
@@ -357,6 +376,8 @@ if [ "\${FIXTURE_UNINSTALL:-0}" = 1 ]; then set -- "$@" --uninstall; fi
     assert.equal(existsSync(transaction), false);
     const uninstalled = run('sh', [wrapper], { env: { ...env, FIXTURE_UNINSTALL: '1' } });
     requireSuccess(uninstalled);
+    assert.equal(readFileSync(join(fixture, 'crontab'), 'utf8'), '');
+    assert.doesNotMatch(readFileSync(join(fixture, 'services.log'), 'utf8'), /unexpected/);
     assert.equal(existsSync(join(binDir, 'polaris-agent')), false);
     assert.equal(existsSync(join(cfgDir, 'config.json')), false);
     assert.equal(existsSync(transaction), false);

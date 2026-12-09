@@ -54,14 +54,57 @@ async fn plain_http_rejects_private_targets_and_dns_answers() {
         "http://localhost/".into(),
         "https://user:secret@example.com/".into(),
     ] {
-        assert!(run_http(&client, &probe(target)).await.is_err());
+        let job = probe(target);
+        assert_eq!(
+            run_http(&client, &job).await.unwrap_err().to_string(),
+            "destination blocked",
+            "{}",
+            job.target
+        );
     }
-    assert!(transport::public_addresses("localhost", 80).await.is_err());
+    assert_eq!(
+        transport::public_addresses("localhost", 80)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "destination blocked"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn plain_http_rejects_raw_urls_before_request_normalization() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let authority = format!("fixture.example.com:{port}");
+    let client = fixture_http_client();
+    for target in [
+        format!("http://user:secret@{authority}/"),
+        format!("http://user@{authority}/"),
+        format!("http://:secret@{authority}/"),
+        format!("http://@{authority}/"),
+        format!("http://%66ixture.example.com:{port}/"),
+        format!("http://{authority}/bad path"),
+        format!("http://{authority}\\path"),
+        format!("http://fix\nture.example.com:{port}/"),
+    ] {
+        let job = probe(target);
+        tokio::select! {
+            result = run_http(&client, &job) => {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "destination blocked",
+                    "{}",
+                    job.target
+                );
+            }
+            _ = listener.accept() => panic!("blocked URL reached the listener: {}", job.target),
+        }
+    }
 }
 
 #[tokio::test]

@@ -886,9 +886,10 @@ async fn run_tls(job: &Probe) -> Outcome {
 }
 
 async fn run_http(client: &reqwest::Client, job: &Probe) -> Result<reqwest::Response> {
+    let url = http_chain::config::chain_url(&job.target)?;
     let mut request = client.request(
         reqwest::Method::from_bytes(job.method.as_bytes())?,
-        &job.target,
+        url,
     );
     if let Some(headers) = job.options.get("headers").and_then(Value::as_object) {
         for (key, value) in headers {
